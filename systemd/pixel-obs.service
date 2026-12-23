@@ -1,0 +1,12 @@
+[Unit]
+Description=pixel-obs: phone camera (USB or Wi-Fi) and microphone in OBS, panel http://127.0.0.1:8726/
+After=pipewire.service
+
+[Service]
+# install.sh links bin/pixel-obs into ~/.local/bin: the unit does not depend on where the repository is cloned
+ExecStart=%h/.local/bin/pixel-obs
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

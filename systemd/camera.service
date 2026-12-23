@@ -1,0 +1,17 @@
+[Unit]
+Description=Camera: films with any camera of this PC, loop station, page on http://127.0.0.1:8728/
+After=pipewire.service wireplumber.service graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/bin/camera-server
+EnvironmentFile=-%h/.config/camera.env
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=3
+# a take being recorded is finished and unsaved loops are saved before it stops
+TimeoutStopSec=600
+KillMode=mixed
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=graphical-session.target default.target

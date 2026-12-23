@@ -1,0 +1,1563 @@
+#!/usr/bin/env python3
+"""pixel-obs: drives an Android phone camera (USB webcam mode or Wi-Fi) and a microphone in OBS, from outside OBS.
+Runs as a systemd user service (systemd/pixel-obs.service).
+
+- "Pixel camera" window (Qt window `pixel-obs window`; the same page is served on http://127.0.0.1:8726/):
+    Vertical (phone upright, 9:16 video) / Horizontal (phone sideways, 16:9) / Rotate 90° / Flip / Mirror / Off.
+    Without a cable, the Wi-Fi stream (pixel-cam) goes to the "Pixel Wi-Fi" scene. No OBS dock: under Wayland OBS
+    disables browser docks (get_browser_lib in obs-browser).
+- Guard: reopens the webcam when the phone comes back over USB, switches the phone back to webcam mode if it is
+    plugged in in another mode, reconnects the microphone when OBS receives nothing from it (empty meter), turns the
+    camera off when OBS starts if it was off.
+
+Everything goes through obs-websocket and nothing runs inside OBS: a Lua script calling the OBS frontend from its timers
+(UI thread) freezes OBS.
+
+Usage: pixel-obs            # the service (panel and guard)
+                pixel-obs CMD        # vertical | horizontal | rotate | flip | mirror | off | measure | state (to the running service)
+                pixel-obs panel      # opens (or reopens in front) the Pixel camera window
+"""
+import asyncio
+import base64
+import glob
+import hashlib
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pixelcommon as pc   # noqa: E402
+
+S = pc.load()   # configuration with defaults; reloaded by save_settings()
+S_SAVED = None   # during a Test (S then holds the on-screen values): the saved configuration
+
+PORT = int(os.environ.get("PIXEL_OBS_PORT", S.panel_port))
+PIXEL_CAM = os.environ.get("PIXEL_CAM") or str(Path(__file__).resolve().parent / "pixel-cam")   # not on the PATH of the systemd service
+OBS_WS = f"ws://127.0.0.1:{S.obs_port}"
+STATE = Path.home() / ".local/state/pixel-obs/state.json"
+PANEL = Path(__file__).resolve().parent.parent / "obs" / "pixel-panel.html"
+SECOND_CAM_FILTER = "Pixel Wi-Fi sync"
+VERTICAL_PROFILE = "Pixel camera vertical"   # OBS profile used by Vertical when canvas = "profile"
+# Settings of the user's profile copied into ours when it is created: a new profile has the OBS defaults, and the
+# user's recordings would go elsewhere (other folder, other format) as soon as they switch to Vertical.
+PROFILE_PARAMS = (("SimpleOutput", "FilePath"), ("SimpleOutput", "RecFormat2"), ("SimpleOutput", "RecQuality"),
+                     ("SimpleOutput", "RecEncoder"), ("SimpleOutput", "VBitrate"), ("SimpleOutput", "ABitrate"),
+                     ("AdvOut", "RecFilePath"), ("AdvOut", "RecFormat2"), ("AdvOut", "RecEncoder"), ("AdvOut", "RecType"),
+                     ("Output", "Mode"), ("Video", "FPSType"), ("Video", "FPSCommon"), ("Video", "ScaleType"),
+                     ("Audio", "SampleRate"), ("Audio", "ChannelSetup"))
+CREATED_MIC = "Pixel camera microphone"   # name of the microphone source when OBS had none and a microphone is chosen
+# Filters we put on the microphone (mic_gain_db, mic_noise_suppression, mic_limiter), in this order.
+# Filters added by OBS or the user are never touched: only these names are.
+MIC_FILTERS = (("Pixel camera noise suppression", "noise_suppress_filter_v2"), ("Pixel camera gain", "gain_filter"),
+                 ("Pixel camera limiter", "limiter_filter"))
+# Microphone sound arrives at once while the picture travels (Wi-Fi, relay, OBS): the sound is delayed by the
+# measured picture latency through the OBS sync offset of the microphone.
+# Wi-Fi: 310 ms with pixel-constant-latency.lua, measured with 9 claps read frame by frame (250 to 370 ms);
+# `pixel-obs measure` refines it.
+DELAY_FILE = Path.home() / ".local/state/pixel-obs/delai.json"
+# SetInputAudioSyncOffset is in milliseconds, -950 to 20000 (obs-websocket 5 protocol). Checked: 650 and 1200 ms
+# show up in the recording (628 and 1178 ms measured).
+OBS_OFFSET_MAX = 20000
+# video format and rotation of the webcam picture (always landscape) for the matching phone position
+FORMATS = {"vertical": (1080, 1920, 90), "horizontal": (1920, 1080, 0)}
+
+
+def cam_settings():
+    """OBS V4L2 source settings: MJPG, size and frame rate from the config."""
+    w, h = S.size_wh
+    return {"input": 0, "pixelformat": 0x47504A4D,             # MJPG
+            "resolution": (w << 16) | h, "framerate": (1 << 16) | S.fps,
+            "buffering": False, "auto_reset": False, "timeout_frames": 60}
+
+
+def wifi_rot():
+    return int(os.environ.get("PIXEL_OBS_WIFI_ROT", S.wifi_rotation))   # offset between the scrcpy stream and the USB webcam
+COMMANDS = ("vertical", "horizontal", "rotate", "flip", "mirror", "off", "measure")
+# Origins allowed to frame the panel come from the config (frame_ancestors).
+# The page and its files (allow list); relative URLs, valid locally and behind a reverse proxy
+FILES = {"/ui.css": ("text/css; charset=utf-8", "ui.css"), "/panel.css": ("text/css; charset=utf-8", "panel.css"),
+            "/fonts/Inter.woff2": ("font/woff2", "fonts/Inter.woff2"), "/icon.svg": ("image/svg+xml", "icon.svg"),
+            "/icon-192.png": ("image/png", "icon-192.png"), "/icon-512.png": ("image/png", "icon-512.png"),
+            "/manifest.webmanifest": ("application/manifest+json", "manifest.webmanifest")}
+WINDOW_PID = Path.home() / ".local/state/pixel-obs/window.pid"
+
+
+def window_pid():
+    """pid of the Pixel camera window if it is running (checked against its command line: a stale pid can be reused
+    by another process)."""
+    try:
+        pid = int(WINDOW_PID.read_text())
+        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except (OSError, ValueError):
+        return None
+    return pid if any(c.endswith(b"pixel-obs") for c in cmd) and b"window" in cmd else None
+
+
+def open_panel(replacing=False):
+    """Qt window "Pixel camera" (pixel-obs window), in its own unit. replace: closes the old one so that the new one
+    comes to the front (under Wayland an open window cannot raise itself)."""
+    pid = window_pid()
+    if pid and not replacing:
+        return
+    if pid:
+        os.kill(pid, 15)
+        time.sleep(0.5)
+    subprocess.Popen(["systemd-run", "--user", "--quiet", "--collect", f"--unit=pixel-window-{int(time.time())}",
+                      str(Path(__file__).resolve()), "window"], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    log("Pixel camera window opened")
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+# ---------- pure computations (tested in tests/test_pixel_obs.py) ----------
+
+def transform(cw, ch, sw, sh, rot, mirror):
+    """Picture filling the frame (cropped, never black bars), centred, rotated, mirrored horizontally."""
+    sw, sh = (sw or 1920), (sh or 1080)
+    quarter = rot % 180 == 90
+    k = max(cw / sh, ch / sw) if quarter else max(cw / sw, ch / sh)
+    sx, sy = k, k
+    if mirror:  # mirror on screen: the picture axis that becomes horizontal after rotation
+        if quarter:
+            sy = -k
+        else:
+            sx = -k
+    return {"boundsType": "OBS_BOUNDS_NONE", "alignment": 0, "rotation": float(rot % 360),
+            "scaleX": sx, "scaleY": sy, "positionX": cw / 2, "positionY": ch / 2,
+            "cropLeft": 0, "cropRight": 0, "cropTop": 0, "cropBottom": 0}
+
+
+def rotation(state):
+    return (FORMATS[state["mode"]][2] + (180 if state["flipped"] else 0) + 90 * state.get("quarter", 0)) % 360
+
+
+def canvas_size(scene, sources, mode):
+    """(width, height) a scene asks for, None = change nothing: the OBS canvas is shared by all scenes, so the phone's
+    vertical canvas must not stay on a second webcam that films in landscape."""
+    if scene in (S.scene_usb, S.scene_wifi):
+        return FORMATS[mode][:2]
+    return FORMATS["horizontal"][:2] if S.source_second_webcam in sources else None
+
+
+def mic_alive(levels):
+    """OBS meter of a source: [[magnitude, peak, input peak], ...] per channel. A source that receives nothing gives an
+    empty list or an input peak of 0; a microphone muted in OBS keeps its input peak (3rd value, before the fader)
+    and the noise floor of a real microphone never reaches 0."""
+    return any(len(c) >= 3 and c[2] > 0 for c in (levels or []))
+
+
+def mic_level(magnitude, pic, source=""):
+    """Result of the microphone test: level in dB (OBS magnitude, 1.0 = 0 dB) and state. "loud": the signal clips."""
+    db = round(20 * math.log10(magnitude), 1) if magnitude > 0 else None
+    state = "silent" if db is None or db < -60 else "loud" if pic >= 0.98 else "ok"
+    return {"db": db, "state": state, "source": source}
+
+
+def restart_pause(n):
+    """Seconds to wait before restarting the Wi-Fi stream, after n restarts in a row without a picture."""
+    return 15 if n < 3 else 60
+
+
+def mic_needs_repair(now_, last_meter, last_sound, last_repair):
+    """Meters arrive but the microphone has received nothing for 6 s."""
+    return (now_ - last_meter < 3 and now_ - last_sound > 6
+            and now_ - last_repair > 20)
+
+
+def obs_config_dir():
+    """OBS configuration folder: native or Flatpak, the one holding the obs-websocket config (else native)."""
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    candidates = [base / "obs-studio", Path.home() / ".var/app/com.obsproject.Studio/config/obs-studio"]
+    for c in candidates:
+        if (c / "plugin_config/obs-websocket/config.json").exists():
+            return c
+    return next((c for c in candidates if c.exists()), candidates[0])
+
+
+def delay_key(source):
+    """A microphone delay is measured for a camera / microphone pair: changing either changes the key."""
+    cam = S.camera_glob if source == "usb" else (S.phone_serial or "-")
+    return f"{source}:{cam}|{S.mic_device or S.mic or '-'}"
+
+
+def read_delays():
+    """{pair key: ms}. An older delay.json (one value per mode: {"wifi": 310}) applies to the current pair."""
+    try:
+        d = json.loads(DELAY_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+    if isinstance(d.get("delays"), dict):
+        return d["delays"]
+    return {delay_key(k): int(v) for k, v in d.items() if k in ("wifi", "usb") and isinstance(v, (int, float))}
+
+
+def write_delays(delay_map):
+    DELAY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    DELAY_FILE.write_text(json.dumps({"delays": delay_map}))
+
+
+# ---------- phone ----------
+
+def obs_age():
+    """Seconds since OBS started (large if unknown)."""
+    out = sh("ps", "-o", "etimes=", "-C", "obs").split()
+    return min((int(x) for x in out if x.isdigit()), default=10 ** 6)
+
+
+def pixel_node():
+    nodes = sorted(glob.glob(S.camera_glob)) if S.camera_glob else []
+    return nodes[0] if nodes else None
+
+
+def sh(*cmd, timeout=10):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return (r.stdout + r.stderr).strip()
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return ""
+
+
+def adb_devices():
+    return pc.parse_adb_devices(sh("adb", "devices", "-l"))
+
+
+def adb_phone(devices, usb):
+    """The wanted phone among the adb devices: the one in the config (phone_serial = its ro.serialno), else the one
+    phone_match lets through. usb: connected by cable; otherwise reached without one (Wi-Fi, relay, tailnet)."""
+    return pc.pick_phone(devices, S.phone_serial, S.phone_match, pc.ro_serialno, usb=usb)[0]
+
+
+def adb_usb_serial():
+    """The phone connected OVER USB (never Wi-Fi or tailnet: a phone that is away is left alone)."""
+    return adb_phone(adb_devices(), True)
+
+
+def adb_wifi_serial():
+    """The phone reachable by adb without a cable (Wi-Fi or tailnet): used for the pixel-cam stream."""
+    return adb_phone(adb_devices(), False)
+
+
+def phone_detail():
+    """(state, reason): phone state for the panel, and why it is missing or ambiguous (empty otherwise)."""
+    if pixel_node():
+        return "webcam", ""
+    devices = adb_devices()   # a single `adb devices` per panel reading
+    usb, usb_reason = pc.pick_phone(devices, S.phone_serial, S.phone_match, pc.ro_serialno, usb=True)
+    if usb:
+        return "usb", ""
+    wifi, reason = pc.pick_phone(devices, S.phone_serial, S.phone_match, pc.ro_serialno, usb=False)
+    if wifi:
+        return "wifi", ""
+    return "absent", (usb_reason if usb_reason.startswith("several") else reason)
+
+
+def phone():
+    return phone_detail()[0]
+
+
+def wifi_active():
+    """True if pictures arrive, or if the stream was just started and has had no time to send any (rate measurement,
+    server push, wake up: 10 to 30 s). Without this grace period the guard killed every start after 15 s and
+    restarted in a loop."""
+    return sh(PIXEL_CAM, "status").strip() in ("active", "starting")
+
+
+def start_wifi():
+    """Wi-Fi stream always in landscape, like the USB webcam: OBS rotates it according to the mode."""
+    out = sh(PIXEL_CAM, "on", "--facing", S.facing, "--rotate", "0", "--fps", str(S.fps), "--size", S.size, timeout=60)
+    log("pixel-cam on ->", out.splitlines()[-1] if out else "")
+    return "activ" in out or "active" in out
+
+
+def switch_to_webcam():
+    """Switches the USB-connected phone to webcam mode, only if it is not in it (sending it again cuts the video)."""
+    serial = adb_usb_serial()
+    if not serial:
+        return False
+    if "uvc" in sh("adb", "-s", serial, "shell", "svc usb getFunctions"):
+        return True
+    log("phone on USB outside webcam mode: switching to webcam")
+    sh("adb", "-s", serial, "shell", "svc usb setFunctions uvc")
+    return True
+
+
+# ---------- obs-websocket ----------
+
+class Busy(Exception):
+    """A Test is already running."""
+
+
+class ObsError(Exception):
+    pass
+
+
+def _b64sha(s):
+    return base64.b64encode(hashlib.sha256(s.encode()).digest()).decode()
+
+
+class Obs:
+    def __init__(self, guard):
+        self.guard = guard
+        self.ws = None
+        self.pending = {}
+        self.n = 0
+
+    async def run_loop(self):
+        import websockets
+        while True:
+            try:
+                pw = json.loads((obs_config_dir() / "plugin_config/obs-websocket/config.json").read_text()).get("server_password", "")
+                async with websockets.connect(OBS_WS, max_size=None, open_timeout=5) as ws:
+                    hello = json.loads(await ws.recv())["d"]
+                    ident = {"rpcVersion": 1, "eventSubscriptions": 1 | (1 << 2) | (1 << 16)}  # General + Scenes + InputVolumeMeters
+                    a = hello.get("authentication")
+                    if a:
+                        ident["authentication"] = _b64sha(_b64sha(pw + a["salt"]) + a["challenge"])
+                    await ws.send(json.dumps({"op": 1, "d": ident}))
+                    if json.loads(await ws.recv()).get("op") != 2:
+                        raise ObsError("OBS refused the password")
+                    self.ws = ws
+                    log("OBS connected")
+                    # the stream may already be running (systemd restart, USB plug): the state must know
+                    if subprocess.run([PIXEL_CAM, "status"], capture_output=True, text=True).stdout.strip() in ("active", "starting"):
+                        self.guard.state["camera"] = True
+                    asyncio.create_task(self.guard.on_connect())
+                    async for raw in ws:
+                        m = json.loads(raw)
+                        if m["op"] == 7:
+                            fut = self.pending.pop(m["d"]["requestId"], None)
+                            if fut and not fut.done():
+                                fut.set_result(m["d"])
+                        elif m["op"] == 5:
+                            self.guard.on_event(m["d"])
+            except (OSError, asyncio.TimeoutError) as e:
+                if self.ws is not None:
+                    log("OBS lost:", e)
+            except Exception as e:  # noqa: BLE001: the service must never die
+                log("OBS error:", type(e).__name__, e)
+            finally:
+                if self.ws is not None:
+                    log("OBS disconnected")
+                self.ws = None
+                for fut in self.pending.values():
+                    if not fut.done():
+                        fut.set_exception(ObsError("OBS was closed"))
+                self.pending.clear()
+            await asyncio.sleep(3)
+
+    async def req(self, typ, data=None, timeout=10):
+        if self.ws is None:
+            raise ObsError("OBS is not open.")
+        self.n += 1
+        rid = str(self.n)
+        fut = asyncio.get_running_loop().create_future()
+        self.pending[rid] = fut
+        await self.ws.send(json.dumps({"op": 6, "d": {"requestType": typ, "requestId": rid,
+                                                       "requestData": data or {}}}))
+        try:
+            d = await asyncio.wait_for(fut, timeout)
+        except asyncio.TimeoutError:
+            self.pending.pop(rid, None)
+            raise ObsError(f"OBS is not answering ({typ})")
+        st = d["requestStatus"]
+        if not st["result"]:
+            raise ObsError(f"OBS refused ({typ}): {st.get('comment', st['code'])}")
+        return d.get("responseData") or {}
+
+
+# ---------- the guard ----------
+
+class Guard:
+    def __init__(self):
+        self.obs = Obs(self)
+        self.powered_at = -1.0   # last power on by a button (time.monotonic)
+        self.state = {"camera": False, "mode": S.format if S.format in FORMATS else "vertical", "flipped": False, "quarter": 0, "mirror": True}
+        try:
+            self.state.update(json.loads(STATE.read_text()))
+        except (OSError, ValueError):
+            pass
+        self._message, self._message_t = "", 0.0
+        self.lock = asyncio.Lock()
+        self.previous_node = None
+        self.source = "usb"   # "usb" (V4L2 webcam) or "wifi" (pixel-cam stream): what is in use right now
+        self.last_meter = 0.0
+        self.last_sound = time.monotonic()
+        self.last_repair = 0.0
+        self.last_webcam_attempt = 0.0
+        self.wifi_restarts = 0       # Wi-Fi stream restarts in a row without a picture
+        self.mic_muted = False
+        self.mic_source = S.mic if S.mic_enabled else ""   # OBS microphone source; "" = microphone not managed
+        self.mic_created = False        # we created the microphone source (it must also be in the Wi-Fi scene)
+        self.last_panel_poll = 0.0   # last /state read by the window (every 1.5 s)
+        self.applied_delay = None       # audio delay already applied to the microphone
+        self.usb_seen = pixel_node() is not None and S.auto_on != "always"   # already there at start: no automatic power on
+        self.trial_running = False
+        self.mic_off_scene = False
+        self.was_off_scene = False
+        self.tel, self.tel_at, self.tel_pending = ("absent", ""), -1e9, False   # last phone state read for /state
+        self.pending_restore = None   # state before a Test whose restore failed (OBS closed): restored on reconnection
+        self.trial_levels = None    # {"mag", "pic"} of the microphone during a Test (None = no test running)
+
+    def panel_open(self):
+        return time.monotonic() - self.last_panel_poll < 6
+
+    @property
+    def message(self):
+        return self._message if time.monotonic() - self._message_t < 20 else ""
+
+    @message.setter
+    def message(self, text_):
+        self._message, self._message_t = text_, time.monotonic()
+
+    def persist(self):
+        STATE.parent.mkdir(parents=True, exist_ok=True)
+        STATE.write_text(json.dumps(self.state))
+
+    def on_event(self, d):
+        if d.get("eventType") == "CurrentProgramSceneChanged":
+            self.scene_task = asyncio.create_task(self.follow_scene())
+        if d.get("eventType") == "InputVolumeMeters":
+            now = time.monotonic()
+            self.last_meter = now
+            for i in d["eventData"]["inputs"]:
+                if self.mic_source and i["inputName"] == self.mic_source and mic_alive(i.get("inputLevelsMul")):
+                    self.last_sound = now
+                if self.trial_levels is not None and i["inputName"] == self.mic_source:
+                    for c in i.get("inputLevelsMul") or []:
+                        if len(c) > 1:
+                            self.trial_levels["mag"] = max(self.trial_levels["mag"], c[0])
+                            self.trial_levels["pic"] = max(self.trial_levels["pic"], c[1])
+
+    async def obs_connected(self):
+        """Connection to OBS: OBS starting (camera off, window opened) or service restarted (state restored)."""
+        on_connect = time.monotonic()
+        await asyncio.sleep(2)
+        self.last_sound = time.monotonic()
+        launching = obs_age() < 90
+        if launching:
+            open_panel()
+        async with self.lock:
+            try:
+                if (await self.obs.req("GetRecordStatus"))["outputActive"]:
+                    return  # never cut the picture of a running recording
+                # turned on by a button since this connection: that was intended, do not turn it off
+                if launching and self.state["camera"] and self.powered_at < on_connect:
+                    self.state["camera"] = False   # do not leave the camera on: it is turned on again by a button
+                    self.persist()
+                    await asyncio.to_thread(sh, PIXEL_CAM, "off", timeout=30)
+                self.applied_delay = None   # OBS (re)started: the microphone setting must be applied again
+                if self.state["camera"]:
+                    await self.power_on()
+                    await self.frame_picture()
+                else:
+                    await self.clear_camera()
+                # always: put the microphone back on its device and apply the delay of the current mode
+                await self.audio_delay()
+            except ObsError as e:
+                log("restoring state:", e)
+
+    async def clear_camera(self):
+        """Detaches the OBS webcam source (empty device_id). A source that does not exist yet is not an error."""
+        try:
+            await self.obs.req("SetInputSettings", {"inputName": S.source_usb, "inputSettings": {"device_id": ""}})
+        except ObsError as e:
+            if "No source was found" not in str(e):
+                raise
+
+    async def ensure_usb_scene(self):
+        """Creates the configured scene and webcam source if OBS lacks them (no device yet: open_camera sets it).
+        Nothing is touched when they exist."""
+        scenes = [x["sceneName"] for x in (await self.obs.req("GetSceneList"))["scenes"]]
+        entries = [x["inputName"] for x in (await self.obs.req("GetInputList"))["inputs"]]
+        if S.scene_usb not in scenes:
+            await self.obs.req("CreateScene", {"sceneName": S.scene_usb})
+            log("scene created:", S.scene_usb)
+        if S.source_usb not in entries:
+            await self.obs.req("CreateInput", {"sceneName": S.scene_usb, "inputName": S.source_usb, "inputKind": "v4l2_input",
+                                               "inputSettings": {}})
+            log("source created:", S.source_usb)
+        elif S.source_usb not in [x["sourceName"] for x in (await self.obs.req("GetSceneItemList", {"sceneName": S.scene_usb}))["sceneItems"]]:
+            await self.obs.req("CreateSceneItem", {"sceneName": S.scene_usb, "sourceName": S.source_usb})
+
+    async def on_connect(self):
+        await self.obs_connected()
+        await self.follow_scene()
+
+    async def follow_scene(self):
+        """Sets the canvas to the format of the live scene (canvas = "current"), never while recording or streaming."""
+        if S.canvas != "current":
+            return
+        async with self.lock:
+            try:
+                if ((await self.obs.req("GetRecordStatus"))["outputActive"]
+                        or (await self.obs.req("GetStreamStatus"))["outputActive"]):
+                    return
+                scene = (await self.obs.req("GetCurrentProgramScene"))["sceneName"]
+                items = (await self.obs.req("GetSceneItemList", {"sceneName": scene}))["sceneItems"]
+                wanted_size = canvas_size(scene, [i["sourceName"] for i in items], self.state["mode"])
+                vs = await self.obs.req("GetVideoSettings")
+                if not wanted_size or (vs["baseWidth"], vs["baseHeight"], vs["outputWidth"], vs["outputHeight"]) == wanted_size * 2:
+                    return
+                w, h = wanted_size
+                await self.obs.req("SetVideoSettings", {"baseWidth": w, "baseHeight": h,
+                                                         "outputWidth": w, "outputHeight": h}, timeout=20)
+                log(f"scene \"{scene}\": canvas {w}x{h}")
+                if self.state["camera"] and scene in (S.scene_usb, S.scene_wifi):
+                    await asyncio.sleep(0.5)
+                    await self.frame_picture()
+            except ObsError as e:
+                log("scene canvas:", e)
+
+    async def open_camera(self, node):
+        # clear then set device_id: forces OBS to reopen the device (the phone just reappeared)
+        await self.obs.req("SetInputSettings", {"inputName": S.source_usb, "inputSettings": {"device_id": ""}})
+        await self.obs.req("SetInputSettings", {"inputName": S.source_usb, "inputSettings": dict(cam_settings(), device_id=node)})
+        self.previous_node = node
+        log("webcam opened:", node)
+
+    async def measure(self, nb_seconds=12, file_path=None):
+        """Clap test: OBS records 12 s, you clap 5 times, visibly AND audibly, and the picture lag behind the sound is
+        computed. The result is saved and applied at once."""
+        file_path = file_path or None
+        records_here = file_path is None
+        if records_here and not self.state["camera"]:
+            raise ObsError("Turn on the camera first (vertical or horizontal) to measure the sync.")
+        if file_path is None:
+            if (await self.obs.req("GetRecordStatus"))["outputActive"]:
+                raise ObsError("A recording is already running: stop it, or give the file to analyse "
+                                "(pixel-obs measure /path/to/file.mp4).")
+            await self.obs.req("StartRecord")
+            self.message = f"Recording: clap 5 times within {nb_seconds} s, where the camera can see and hear you."
+            await asyncio.sleep(nb_seconds)
+            st = await self.obs.req("StopRecord")
+            file_path = st.get("outputPath") or ""   # obs-websocket 5: outputPath (not outputFile), checked on OBS 32.1.1
+            if not file_path or not Path(file_path).exists():
+                folder = (await self.obs.req("GetRecordDirectory")).get("recordDirectory")
+                found = latest_recording(folder)
+                file_path = str(found) if found else ""
+        if not file_path or not Path(file_path).exists():
+            raise ObsError("No recording to analyse: check the recording settings in OBS.")
+        lag, details = measured_latency(file_path)
+        if lag is None:
+            self.message = f"Could not measure ({details}): {file_path}"
+            return self.message
+        if not records_here:
+            # the offset in place when this file was filmed is unknown: change nothing
+            self.message = (f"In this file, the picture arrives {lag} ms after the sound ({details}). "
+                            f"Nothing was changed: measure without a file to adjust the microphone.")
+            return self.message
+        # the recording already had the current offset: what remains adds to it
+        if not self.mic_source:
+            raise ObsError("No microphone is set up: choose one in Settings, then measure again.")
+        before = int((await self.obs.req("GetInputAudioSyncOffset", {"inputName": self.mic_source}))["inputAudioSyncOffset"])
+        total = max(0, min(OBS_OFFSET_MAX, before + lag))
+        measure = read_delays()
+        measure[delay_key(self.source)] = total
+        write_delays(measure)
+        await self.audio_delay()
+        self.message = (f"Remaining gap {lag} ms ({details}): microphone delay goes from {before} to {total} ms "
+                        f"({self.source}). Measure again: the gap should drop close to 0.")
+        return self.message
+
+    # ----- settings (Settings page of the panel) -----
+
+    async def obs_mics(self):
+        """Microphones offered by the OBS audio capture source (obs-websocket GetInputPropertiesListPropertyItems,
+        checked on OBS 32.1.1). None: OBS has no audio capture source, or is not there."""
+        entries = (await self.obs.req("GetInputList"))["inputs"]
+        captures = [i["inputName"] for i in entries if i["inputKind"] in ("pulse_input_capture", "alsa_input_capture")]
+        if not captures:
+            return None
+        name_ = self.mic_source if self.mic_source in captures else captures[0]
+        items = (await self.obs.req("GetInputPropertiesListPropertyItems",
+                                    {"inputName": name_, "propertyName": "device_id"}))["propertyItems"]
+        return pc.mics_from_obs_items(items)
+
+    async def list_devices(self):
+        """Phones (adb), cameras (/dev/v4l) and microphones (OBS, else PipeWire) offered by the Settings page."""
+        phones = asyncio.to_thread(lambda: pc.list_phones(adb_devices(), pc.ro_serialno))
+        cameras = asyncio.to_thread(pc.list_cameras)
+        mics, origin_ = None, "pipewire"
+        if self.obs.ws is not None:
+            try:
+                mics = await self.obs_mics()
+                origin_ = "obs"
+            except (ObsError, KeyError):
+                mics = None
+        if mics is None:
+            origin_ = "pipewire"
+            mics = await asyncio.to_thread(pc.list_mics_pactl)
+        return {"phones": await phones, "cameras": await cameras, "mics": mics, "mics_from": origin_}
+
+    async def save_prefs(self, updates):
+        """Writes the settings to config.json and applies them at once (microphone, delay, running Wi-Fi stream):
+        ValueError if a value is refused."""
+        global S
+        if self.trial_running:
+            raise Busy("A test is running: save once it has finished.")
+        own_ones = pc.validate_updates(updates)
+        before = S
+        delay_map = read_delays() if DELAY_FILE.exists() else {}
+        keys_before = {src: delay_key(src) for src in ("wifi", "usb")}
+        S = pc.save(own_ones)
+        if before.camera_glob != S.camera_glob or before.auto_on != S.auto_on:
+            self.usb_seen = pixel_node() is not None   # a webcam already plugged in is not a plug event: no power on at Save
+        if delay_map:
+            for src, previous in keys_before.items():   # earlier delays stay attached to the old camera / microphone pair
+                new_one = delay_key(src)
+                if new_one != previous and previous in delay_map and not before.phone_serial and S.phone_serial and new_one not in delay_map:
+                    delay_map[new_one] = delay_map[previous]   # the same phone, now named by its serial number
+            write_delays(delay_map)
+        self.applied_delay = None
+        changed = {"facing", "fps", "size"} & {k for k in own_ones if getattr(before, k) != getattr(S, k)}
+        framing = "wifi_rotation" in own_ones and before.wifi_rotation != S.wifi_rotation
+        try:
+            async with self.lock:
+                await self.audio_delay()
+                if self.state["camera"] and self.source == "wifi" and (changed or framing):
+                    if changed:   # the Wi-Fi stream restarts with the new settings
+                        await asyncio.to_thread(sh, PIXEL_CAM, "off", timeout=30)
+                        await self.power_on_wifi()
+                    await self.frame_picture()
+        except ObsError as e:
+            log("settings applied without OBS:", e)
+        self.message = "Settings saved."
+        return self.message
+
+    async def capture_state(self):
+        """What a Test that turns the camera on must give back: live scene, video, profile, panel state."""
+        scene = await self.obs.req("GetCurrentProgramScene")
+        vs = await self.obs.req("GetVideoSettings")
+        listing_ = await self.obs.req("GetProfileList")
+        prof = listing_["currentProfileName"]
+        return {"scene": scene.get("sceneName") or scene.get("currentProgramSceneName"), "profil": prof, "profils": list(listing_["profiles"]),
+                "source": self.source,
+                "video": {k: vs[k] for k in ("baseWidth", "baseHeight", "outputWidth", "outputHeight", "fpsNumerator", "fpsDenominator") if k in vs},
+                "state": dict(self.state)}
+
+    async def snapshot_mic(self):
+        """Microphone state in OBS before a Test: device, offset and our filters, to give them back unchanged."""
+        name_ = self.mic_source
+        filters = {}
+        try:
+            for f in (await self.obs.req("GetSourceFilterList", {"sourceName": name_}))["filters"]:
+                if f["filterName"] in dict(MIC_FILTERS):
+                    filters[f["filterName"]] = {"kind": f["filterKind"], "settings": f["filterSettings"],
+                                                "enabled": f["filterEnabled"], "index": f["filterIndex"]}
+            prefs = (await self.obs.req("GetInputSettings", {"inputName": name_}))["inputSettings"]
+            offset = (await self.obs.req("GetInputAudioSyncOffset", {"inputName": name_}))["inputAudioSyncOffset"]
+        except (ObsError, KeyError) as e:   # the microphone named in the config does not exist in OBS: nothing to restore
+            log("Test: microphone missing from OBS:", e)
+            return None
+        return {"name": name_, "device_id": prefs.get("device_id") or "default", "offset": offset, "filters": filters,
+                "applied_delay": self.applied_delay}
+
+    async def restore_mic(self, snap):
+        """Puts the microphone back as before the Test, from what OBS held (not from the config: a Test can run before
+        anything is saved). Each step is independent."""
+        name_, failures_list = snap["name"], []
+
+        async def step(what, coro):
+            try:
+                await coro
+            except (ObsError, KeyError) as e:
+                failures_list.append(f"{what}: {e}")
+                log("Test: microphone restore,", what, ":", e)
+        current_ones = {}
+        try:
+            current_ones = {f["filterName"]: f for f in (await self.obs.req("GetSourceFilterList", {"sourceName": name_}))["filters"]}
+        except ObsError as e:
+            failures_list.append(f"filters: {e}")
+        for filter_name, kind_ in MIC_FILTERS:
+            before = snap["filters"].get(filter_name)
+            if before is None and filter_name in current_ones:
+                await step("filter " + filter_name, self.obs.req("RemoveSourceFilter", {"sourceName": name_, "filterName": filter_name}))
+            elif before is not None and filter_name in current_ones:
+                await step("filter " + filter_name, self.obs.req("SetSourceFilterSettings", {"sourceName": name_, "filterName": filter_name,
+                                                                                    "filterSettings": before["settings"]}))
+                await step("filter " + filter_name, self.obs.req("SetSourceFilterEnabled", {"sourceName": name_, "filterName": filter_name,
+                                                                                    "filterEnabled": before["enabled"]}))
+            elif before is not None:
+                await step("filter " + filter_name, self.obs.req("CreateSourceFilter", {"sourceName": name_, "filterName": filter_name, "filterKind": before["kind"],
+                                                                               "filterSettings": before["settings"]}))
+        for filter_name, before in snap["filters"].items():
+            await step("filter order", self.obs.req("SetSourceFilterIndex", {"sourceName": name_, "filterName": filter_name, "filterIndex": before["index"]}))
+        if snap["device_id"]:
+            await step("device", self.obs.req("SetInputSettings", {"inputName": name_, "inputSettings": {"device_id": snap["device_id"]}}))
+        try:
+            now = (await self.obs.req("GetInputAudioSyncOffset", {"inputName": name_}))["inputAudioSyncOffset"]
+            if now != snap["offset"]:
+                if snap["offset"]:
+                    await self.obs.req("SetInputAudioSyncOffset", {"inputName": name_, "inputAudioSyncOffset": 1})   # voir delai_audio
+                    await asyncio.sleep(0.5)
+                await self.obs.req("SetInputAudioSyncOffset", {"inputName": name_, "inputAudioSyncOffset": snap["offset"]})
+        except ObsError as e:
+            failures_list.append(f"delay: {e}")
+        self.applied_delay = snap["applied_delay"]
+        return failures_list
+
+    async def restore(self, before):
+        """Restores camera, profile, video and scene after a Test that turned the camera on. Each step is independent:
+        an OBS error prevents neither stopping the phone stream nor restoring the profile. Returns the errors."""
+        failures_list = []
+
+        async def step(what, coro):
+            try:
+                await coro
+            except Exception as e:   # noqa: BLE001: everything else must still be restored
+                failures_list.append(f"{what}: {e}")
+                log("Test: restore,", what, ":", e)
+        self.state = dict(before["state"])
+        self.persist()
+        self.previous_node = None
+        self.source = before["source"]
+        self.usb_seen = True   # the webcam that the Test made appear is not a plug event: no automatic power on
+        await step("phone stream", asyncio.to_thread(sh, PIXEL_CAM, "off", timeout=30))
+        await step("camera source", self.clear_camera())
+        if pixel_node() and not before["node"] and before.get("usb_serial"):   # the Test switched THIS phone to webcam mode
+            await step("phone usb mode", asyncio.to_thread(sh, "adb", "-s", before["usb_serial"], "shell", "svc usb setFunctions", timeout=30))
+        listing_ = {}
+        try:
+            listing_ = await self.obs.req("GetProfileList")
+            if listing_["currentProfileName"] != before["profil"] and before["profil"] in listing_["profiles"]:
+                await self.obs.req("SetCurrentProfile", {"profileName": before["profil"]}, timeout=20)
+                await asyncio.sleep(1.5)
+        except (ObsError, KeyError) as e:
+            failures_list.append(f"profile: {e}")
+        if VERTICAL_PROFILE in listing_.get("profiles", []) and VERTICAL_PROFILE not in before["profils"] and before["profil"] != VERTICAL_PROFILE:
+            await step("created profile", self.obs.req("RemoveProfile", {"profileName": VERTICAL_PROFILE}))   # created by this Test
+        try:
+            vs = await self.obs.req("GetVideoSettings")
+            if any(vs.get(k) != v for k, v in before["video"].items()):
+                await self.obs.req("SetVideoSettings", before["video"], timeout=20)
+                await asyncio.sleep(0.5)
+        except (ObsError, KeyError) as e:
+            failures_list.append(f"video: {e}")
+        await step("scene", self.obs.req("SetCurrentProgramScene", {"sceneName": before["scene"]}))
+        return failures_list
+
+    async def trial(self, form=None):
+        """Test button: applies what is on screen (without saving), reads the microphone level for 2.5 s and the camera
+        picture. If the camera is off, the Test turns it on for the measurement then restores it. One Test at a time,
+        never while recording or streaming (it changes the microphone and its filters)."""
+        if self.obs.ws is None:
+            raise ObsError("OBS is not open: open OBS, then test again.")
+        if self.trial_running:
+            raise Busy("A test is already running: wait for it to finish.")
+        if not isinstance(form or {}, dict):
+            raise ValueError("expected an object")
+        self.trial_running = True
+        try:
+            async with self.lock:   # nothing else drives OBS during the Test
+                return await self._run_test(form or {})
+        finally:
+            self.trial_running = False
+
+    async def _run_test(self, form):
+        global S, S_SAVED
+        own_ones = pc.validate_updates({k: v for k, v in form.items() if k in pc.EDITABLE})
+        if (await self.obs.req("GetRecordStatus"))["outputActive"] or (await self.obs.req("GetStreamStatus"))["outputActive"]:
+            raise Busy("OBS is recording or streaming: the test would change the microphone and its filters. Test again once it stops.")
+        real = S
+        res = {"mic": None, "image": None, "notes": []}
+        on_screen = pc.Settings({**real.as_dict(), **own_ones, "config_version": pc.CONFIG_VERSION}, True) if own_ones else real
+        powered, before, snap, fini, reads = False, None, None, False, False
+        mic_before, usb_seen_before = self.mic_source, self.usb_seen
+        try:
+            S, S_SAVED = on_screen, real
+            await self.resolve_mic()
+            if self.mic_source:
+                snap = await self.snapshot_mic()   # before anything on screen is changed
+            if not self.state["camera"]:
+                before = await self.capture_state()
+                before["node"] = pixel_node() is not None
+                before["usb_serial"] = await asyncio.to_thread(adb_usb_serial)   # the only phone the Test may switch
+                powered = True   # from now on: even if power on fails half way, the end of the Test restores everything
+                self.message = ""
+                await self.format(self.state["mode"])
+                if not self.message.startswith("Camera on"):
+                    res["notes"].append(self.message or "The camera did not turn on.")
+                else:
+                    reads = True
+                    await asyncio.sleep(1.5)
+            if own_ones and self.mic_source:
+                await self.audio_delay(with_delay=real.mic_enabled)   # on-screen microphone and filters, for the duration of the Test
+            if self.mic_source:
+                if not await self.mic_on_air():
+                    res["mic"] = {"state": "off_air", "db": None, "source": self.mic_source}
+                    res["notes"].append("The microphone is not in the scene that is live in OBS, so OBS does not listen to it now. Switch to a Pixel scene.")
+                else:
+                    self.trial_levels = {"mag": 0.0, "pic": 0.0}
+                    await asyncio.sleep(2.5)
+                    lvl, self.trial_levels = self.trial_levels, None
+                    res["mic"] = mic_level(lvl["mag"], lvl["pic"], self.mic_source)
+            elif S.mic_device:
+                res["notes"].append("OBS has no microphone source yet: save the settings first, then test again.")
+            else:
+                res["notes"].append("No microphone is set up.")
+            if self.state["camera"] and self.message.startswith("Camera on") or (not powered and self.state["camera"]):
+                name_ = S.source_wifi if self.source == "wifi" else S.source_usb
+                try:
+                    shot = await self.obs.req("GetSourceScreenshot", {"sourceName": name_, "imageFormat": "jpg", "imageWidth": 480,
+                                                                      "imageCompressionQuality": 70}, timeout=15)
+                    res["image"] = shot.get("imageData")
+                except ObsError as e:
+                    res["notes"].append(str(e))
+            elif not powered:
+                res["notes"].append("The camera is off: turn it on to see its picture here.")
+            fini = True
+            return res
+        finally:
+            self.trial_levels = None
+            failures_list = []
+            try:
+                if powered and before:
+                    failures_list += await self.restore(before)
+                    self.message = ""   # the "Camera on..." message would be wrong: the camera is given back off
+                if snap:
+                    failures_list += await self.restore_mic(snap)
+            finally:
+                S, S_SAVED = real, None
+                self.mic_source = mic_before
+                self.usb_seen = usb_seen_before or pixel_node() is not None   # what the Test made appear is not a plug event
+            if failures_list and powered and before:
+                self.pending_restore = before   # OBS closed on the way: restored on reconnection
+            if failures_list:
+                res["notes"].append("Could not put everything back (" + "; ".join(failures_list) + "): check OBS and the camera before going live.")
+            elif reads and fini:
+                res["notes"].append("The camera was off: it was turned on for the test and turned off again.")
+
+    async def resolve_mic(self):
+        """OBS microphone source: the configured one, else the only audio capture source OBS has. "" = microphone not
+        managed (the config names none): no forced device, no delay, no repair."""
+        if not S.mic_enabled:
+            self.mic_source = ""
+            return
+        if S.mic:
+            self.mic_source = S.mic
+            return
+        try:
+            entries = (await self.obs.req("GetInputList"))["inputs"]
+        except ObsError:
+            return
+        mic_list = [i["inputName"] for i in entries if i["inputKind"] in ("pulse_input_capture", "alsa_input_capture")]
+        if not mic_list and S.mic_device and not self.trial_running:   # a Test creates nothing in OBS
+            # a microphone is chosen but OBS has no audio capture: create it in the camera scenes
+            await self.ensure_usb_scene()
+            await self.obs.req("CreateInput", {"sceneName": S.scene_usb, "inputName": CREATED_MIC, "inputKind": "pulse_input_capture",
+                                               "inputSettings": {"device_id": S.mic_device}})
+            # audible in every scene: a scene source is only captured while that scene is live
+            for sc in (await self.obs.req("GetSceneList"))["scenes"]:
+                if sc["sceneName"] != S.scene_usb:
+                    try:
+                        await self.obs.req("CreateSceneItem", {"sceneName": sc["sceneName"], "sourceName": CREATED_MIC})
+                    except ObsError as e:
+                        log("microphone added to scene", sc["sceneName"], ":", e)
+            log("microphone source created:", CREATED_MIC)
+            self.mic_created = True
+            mic_list = [CREATED_MIC]
+        if mic_list == [CREATED_MIC]:
+            self.mic_created = True   # created by an earlier run: it still has to be heard in the Wi-Fi scene
+        if len(mic_list) != 1 and self.mic_source == "":
+            log("microphone: OBS has", len(mic_list), "audio capture sources, name the right one (mic key in the config)")
+        self.mic_source = mic_list[0] if len(mic_list) == 1 else ""
+
+    async def mic_on_air(self):
+        """OBS only captures a scene source while that scene is live: False = the microphone is off air (neither global
+        nor in the current scene), a silence that is not a failure."""
+        if not self.mic_source:
+            return True
+        try:
+            if self.mic_source in (await self.obs.req("GetSpecialInputs")).values():
+                return True
+            prog = await self.obs.req("GetCurrentProgramScene")
+            return await self.in_scene(prog.get("sceneName") or prog.get("currentProgramSceneName"))
+        except ObsError:
+            return False
+
+    async def in_scene(self, scene, depth=0, group_=False):
+        """Is the microphone visible in this scene, in a group or in a nested scene? A hidden source is not captured by
+        OBS."""
+        req = ("GetGroupSceneItemList", {"sceneName": scene}) if group_ else ("GetSceneItemList", {"sceneName": scene})
+        for it in (await self.obs.req(*req))["sceneItems"]:
+            if not it.get("sceneItemEnabled", True):
+                continue
+            if it.get("sourceName") == self.mic_source:
+                return True
+            if depth < 4 and (it.get("isGroup") or it.get("sourceType") == "OBS_SOURCE_TYPE_SCENE"):
+                if await self.in_scene(it["sourceName"], depth + 1, bool(it.get("isGroup"))):
+                    return True
+        return False
+
+    async def audio_delay(self, with_delay=True):
+        """Delays the microphone by the real picture latency: the microphone is plugged into the computer while the picture
+        travels (Wi-Fi, relay, OBS). Value measured by `pixel-obs measure`, else the audio_delay_* setting. This is the OBS
+        "audio sync offset", in milliseconds, one value per mode.
+        The microphone stays connected straight to its device (an earlier PipeWire chain also delayed USB and required
+        restarting PipeWire then OBS, which crashed). Without a microphone in the config nothing is set."""
+        await self.resolve_mic()
+        if not self.mic_source:
+            return
+        await self.mic_filters_apply()
+        measure = read_delays()
+        delay = int(measure.get(delay_key(self.source), S.delays.get(self.source, 0))) if self.state["camera"] else 0
+        delay = max(0, min(OBS_OFFSET_MAX, delay))
+        try:
+            if S.mic_device:
+                device_ = (await self.obs.req("GetInputSettings", {"inputName": self.mic_source}))["inputSettings"].get("device_id")
+                if device_ != S.mic_device:
+                    await self.obs.req("SetInputSettings", {"inputName": self.mic_source, "inputSettings": {"device_id": S.mic_device}})
+                    log(f"microphone reconnected straight to its device (was: {device_})")
+        except ObsError as e:
+            log("microphone connection:", e)
+        if not with_delay or delay == self.applied_delay:
+            return
+        await self.second_cam_delay(delay if self.source == "wifi" else 0)
+        try:
+            if delay:
+                # libobs (obs-source.c, last_sync_offset) does not apply a change from 0 to X on a continuous sound, only
+                # from X to Y: go through 1 ms for one audio block. Checked on OBS 32.1.1.
+                await self.obs.req("SetInputAudioSyncOffset", {"inputName": self.mic_source, "inputAudioSyncOffset": 1})
+                await asyncio.sleep(0.5)
+            await self.obs.req("SetInputAudioSyncOffset", {"inputName": self.mic_source, "inputAudioSyncOffset": delay})
+            self.applied_delay = delay
+            log(f"sound delayed by {delay} ms in OBS ({self.source})")
+        except ObsError as e:
+            log("audio delay failed:", e)
+
+    def wanted_filters(self):
+        """{filter name: (type, settings)} the config asks for on the microphone."""
+        wanted = {}
+        gain, noise, limiter_on = S.mic_filters   # the preset of this microphone, else the general settings
+        if noise:
+            wanted[MIC_FILTERS[0][0]] = (MIC_FILTERS[0][1], {"method": "rnnoise"})
+        if gain is not None:
+            wanted[MIC_FILTERS[1][0]] = (MIC_FILTERS[1][1], {"db": float(gain)})
+        if limiter_on:
+            wanted[MIC_FILTERS[2][0]] = (MIC_FILTERS[2][1], {"threshold": -6.0, "release_time": 60})
+        return wanted
+
+    async def mic_filters_apply(self):
+        """Adds, updates or removes our filters on the microphone according to the config. Other filters in the OBS
+        collection stay as they are."""
+        if not self.mic_source:
+            return
+        wanted = self.wanted_filters()
+        try:
+            present = [f["filterName"] for f in (await self.obs.req("GetSourceFilterList", {"sourceName": self.mic_source}))["filters"]]
+            for name_, kind_ in MIC_FILTERS:
+                if name_ in present and name_ not in wanted:
+                    await self.obs.req("RemoveSourceFilter", {"sourceName": self.mic_source, "filterName": name_})
+                elif name_ in present:
+                    await self.obs.req("SetSourceFilterSettings", {"sourceName": self.mic_source, "filterName": name_,
+                                                                   "filterSettings": wanted[name_][1]})
+                elif name_ in wanted:
+                    await self.obs.req("CreateSourceFilter", {"sourceName": self.mic_source, "filterName": name_,
+                                                              "filterKind": kind_, "filterSettings": wanted[name_][1]})
+            remaining = [f["filterName"] for f in (await self.obs.req("GetSourceFilterList", {"sourceName": self.mic_source}))["filters"]]
+            base = len([n for n in remaining if n not in dict(MIC_FILTERS)])
+            for k, name_ in enumerate(n for n, _ in MIC_FILTERS if n in wanted):   # ours at the end of the chain, in order
+                await self.obs.req("SetSourceFilterIndex", {"sourceName": self.mic_source, "filterName": name_, "filterIndex": base + k})
+        except ObsError as e:
+            log("microphone filters:", e)
+
+    async def second_cam_delay(self, delay):
+        """The microphone is shared by all scenes: when it is delayed for the phone over Wi-Fi, the second webcam's
+        picture is delayed too (OBS "Render Delay" filter, 500 ms at most), or it would be ahead of the sound."""
+        delay = min(delay, 500)
+        try:
+            if S.source_second_webcam not in [x["inputName"] for x in (await self.obs.req("GetInputList"))["inputs"]]:
+                return
+            names_ = [f["filterName"] for f in (await self.obs.req("GetSourceFilterList", {"sourceName": S.source_second_webcam}))["filters"]]
+            if SECOND_CAM_FILTER not in names_:
+                if not delay:
+                    return
+                await self.obs.req("CreateSourceFilter", {"sourceName": S.source_second_webcam, "filterName": SECOND_CAM_FILTER,
+                                                          "filterKind": "gpu_delay", "filterSettings": {"delay_ms": delay}})
+            elif delay:
+                await self.obs.req("SetSourceFilterSettings", {"sourceName": S.source_second_webcam, "filterName": SECOND_CAM_FILTER,
+                                                               "filterSettings": {"delay_ms": delay}})
+            await self.obs.req("SetSourceFilterEnabled", {"sourceName": S.source_second_webcam, "filterName": SECOND_CAM_FILTER,
+                                                          "filterEnabled": delay > 0})
+            log(f"second webcam picture delayed by {delay} ms")
+        except ObsError as e:
+            log("second webcam delay failed:", e)
+
+    async def power_on_wifi(self):
+        ok = await asyncio.to_thread(start_wifi)
+        if not ok:
+            self.message = "Could not start the Wi-Fi camera: check that the phone is on and on the same Wi-Fi or Tailscale."
+        return ok
+
+    async def power_on(self):
+        node = pixel_node()
+        usb = node or await asyncio.to_thread(adb_usb_serial)
+        if not usb and await asyncio.to_thread(adb_wifi_serial):
+            self.source = "wifi"
+            self.previous_node = None
+            await self.clear_camera()
+            return await self.power_on_wifi()
+        if self.source == "wifi":
+            await asyncio.to_thread(sh, PIXEL_CAM, "off", timeout=30)
+        self.source = "usb"
+        if not node and await asyncio.to_thread(switch_to_webcam):
+            for _ in range(20):
+                await asyncio.sleep(0.5)
+                node = pixel_node()
+                if node:
+                    break
+        if not node:
+            _, reason = await asyncio.to_thread(phone_detail)
+            self.message = ("Camera ready, but no phone: " + reason + "." if reason
+                            else "Camera ready: plug the phone in with USB-C and it turns on by itself.")
+            self.previous_node = None
+            return False
+        await self.open_camera(node)
+        return True
+
+    async def frame_picture(self):
+        vs = await self.obs.req("GetVideoSettings")
+        wifi = self.source == "wifi"
+        scene, cam = (S.scene_wifi, S.source_wifi) if wifi else (S.scene_usb, S.source_usb)
+        if wifi and S.scene_wifi not in [x["sceneName"] for x in (await self.obs.req("GetSceneList"))["scenes"]]:
+            await self.create_wifi_scene()
+        if wifi:
+            try:
+                await self.obs.req("SetInputSettings", {"inputName": cam,
+                                                       "inputSettings": {"buffering_mb": S.buffering_mb}})
+            except ObsError as e:
+                log("phone source buffer:", e)
+        item = (await self.obs.req("GetSceneItemId", {"sceneName": scene, "sourceName": cam}))["sceneItemId"]
+        tf = (await self.obs.req("GetSceneItemTransform", {"sceneName": scene, "sceneItemId": item}))["sceneItemTransform"]
+        t = transform(vs["baseWidth"], vs["baseHeight"], tf.get("sourceWidth"), tf.get("sourceHeight"),
+                      (rotation(self.state) + (wifi_rot() if wifi else 0)) % 360, self.state["mirror"])
+        await self.obs.req("SetSceneItemTransform", {"sceneName": scene, "sceneItemId": item, "sceneItemTransform": t})
+
+    async def create_wifi_scene(self):
+        inputs = [x["inputName"] for x in (await self.obs.req("GetInputList"))["inputs"]]
+        await self.obs.req("CreateScene", {"sceneName": S.scene_wifi})
+        if S.source_wifi in inputs:
+            await self.obs.req("CreateSceneItem", {"sceneName": S.scene_wifi, "sourceName": S.source_wifi})
+        else:
+            await self.obs.req("CreateInput", {"sceneName": S.scene_wifi, "inputName": S.source_wifi, "inputKind": "ffmpeg_source",
+                                               "inputSettings": {"is_local_file": False, "input": S.udp or "udp://127.0.0.1:23001",
+                                                                 "buffering_mb": S.buffering_mb, "restart_on_activate": False}})
+        log("scene created:", S.scene_wifi)
+        if self.mic_source and self.mic_created:   # the microphone we created must be heard in this scene too
+            await self.obs.req("CreateSceneItem", {"sceneName": S.scene_wifi, "sourceName": self.mic_source})
+
+    async def use_profile(self, mode):
+        """canvas = "profile": Vertical works in its own OBS profile, Horizontal gives back the user's, whose canvas is
+        never changed. True if the canvas of the current profile must be set (vertical profile only)."""
+        listing_ = await self.obs.req("GetProfileList")
+        name_, profiles = listing_["currentProfileName"], listing_["profiles"]
+        if mode == "vertical":
+            if name_ != VERTICAL_PROFILE:
+                self.state["previous_profile"] = name_   # the user's profile, to give back
+                copies = []
+                if VERTICAL_PROFILE not in profiles:
+                    for cat, key_ in PROFILE_PARAMS:
+                        try:
+                            v = (await self.obs.req("GetProfileParameter", {"parameterCategory": cat, "parameterName": key_})).get("parameterValue")
+                        except ObsError:
+                            continue
+                        if v is not None:
+                            copies.append((cat, key_, v))
+                await self.obs.req("SetCurrentProfile" if VERTICAL_PROFILE in profiles else "CreateProfile",
+                                   {"profileName": VERTICAL_PROFILE}, timeout=20)
+                log(f"OBS profile \"{VERTICAL_PROFILE}\" (before: {name_})")
+                await asyncio.sleep(1.5)   # OBS resets the new profile's video just after answering: GetVideoSettings would lie
+                for cat, key_, v in copies:
+                    try:
+                        await self.obs.req("SetProfileParameter", {"parameterCategory": cat, "parameterName": key_, "parameterValue": v})
+                    except ObsError as e:
+                        log("profile: parameter", cat, key_, ":", e)
+            return True
+        before = self.state.get("previous_profile")
+        if name_ == VERTICAL_PROFILE and before in profiles:
+            await self.obs.req("SetCurrentProfile", {"profileName": before}, timeout=20)
+            log(f"OBS profile restored: {before}")
+        self.state.pop("previous_profile", None)
+        return False
+
+    async def format(self, mode):
+        w, h, _ = FORMATS[mode]
+        if (await self.obs.req("GetRecordStatus"))["outputActive"]:
+            raise ObsError("Recording in progress: stop it before changing the format.")
+        await self.ensure_usb_scene()
+        scenes = [x["sceneName"] for x in (await self.obs.req("GetSceneList"))["scenes"]]
+        if S.scene_wifi not in scenes:
+            await self.create_wifi_scene()
+        if S.canvas != "profile":
+            await self.use_profile("horizontal")   # canvas of the current profile: if it is ours, give back the user's first
+        set_canvas = S.canvas != "profile" or await self.use_profile(mode)   # the user's profile keeps its own canvas
+        vs = await self.obs.req("GetVideoSettings")
+        if set_canvas and (vs["baseWidth"], vs["baseHeight"], vs["outputWidth"], vs["outputHeight"]) != (w, h, w, h):
+            await self.obs.req("SetVideoSettings", {"baseWidth": w, "baseHeight": h,
+                                                     "outputWidth": w, "outputHeight": h}, timeout=20)
+            for _ in range(20):
+                vs = await self.obs.req("GetVideoSettings")
+                if (vs["baseWidth"], vs["baseHeight"]) == (w, h):
+                    break
+                await asyncio.sleep(0.5)
+        self.state.update(mode=mode, camera=True)
+        self.powered_at = time.monotonic()
+        self.persist()
+        ok = await self.power_on()
+        await self.obs.req("SetCurrentProgramScene", {"sceneName": S.scene_wifi if self.source == "wifi" else S.scene_usb})
+        await self.audio_delay()
+        if ok and self.source == "wifi" and set_canvas:   # never change the frame rate of the user's profile
+            vs = await self.obs.req("GetVideoSettings")
+            if vs.get("fpsNumerator") / max(vs.get("fpsDenominator") or 1, 1) != S.fps:
+                await self.obs.req("SetVideoSettings", {"fpsNumerator": S.fps, "fpsDenominator": 1}, timeout=20)
+            await asyncio.sleep(2)   # let OBS read the stream to learn the picture size
+        await self.frame_picture()
+        if ok:
+            self.message = f"Camera on, {mode} ({w}x{h}), " + ("over Wi-Fi." if self.source == "wifi" else "over USB.")
+
+    async def commande(self, name_, payload=b""):
+        async with self.lock:
+            self.message = ""
+            if name_ in FORMATS:
+                await self.format(name_)
+            elif name_ == "rotate":
+                self.state["quarter"] = (self.state.get("quarter", 0) + 1) % 4
+                self.persist()
+                await self.frame_picture()
+                self.message = f"Picture rotated to +{90 * self.state["quarter"]}°."
+            elif name_ == "flip":
+                self.state["flipped"] = not self.state["flipped"]
+                self.persist()
+                await self.frame_picture()
+                self.message = "Picture flipped."
+            elif name_ == "mirror":
+                self.state["mirror"] = not self.state["mirror"]
+                self.persist()
+                await self.frame_picture()
+                self.message = "Mirror " + ("on." if self.state["mirror"] else "off.")
+            elif name_ == "measure":
+                file_path = None
+                if payload:
+                    text_ = payload.decode(errors="replace").strip()
+                    if text_.startswith("{"):
+                        file_path = json.loads(text_).get("file")
+                    elif text_:
+                        file_path = text_
+                await self.measure(file_path=file_path)
+            elif name_ == "off":
+                self.state["camera"] = False
+                self.persist()
+                await self.clear_camera()
+                await asyncio.to_thread(sh, PIXEL_CAM, "off", timeout=30)
+                self.previous_node = None
+                self.message = "Camera off."
+                await self.audio_delay()
+            else:
+                raise ObsError(f"Unknown command: {name_}")
+            log("commande", name_, "->", self.message)
+            return self.message
+
+    async def watch(self):
+        while True:
+            await asyncio.sleep(2)
+            if self.obs.ws is None or self.trial_running:
+                continue   # during a Test nothing else decides about camera or microphone
+            try:
+                if self.pending_restore and not self.lock.locked():
+                    before, self.pending_restore = self.pending_restore, None
+                    if not self.state["camera"]:   # nobody turned the camera back on meanwhile
+                        async with self.lock:
+                            failures_list = await self.restore(before)
+                            self.message = ""
+                            if failures_list:
+                                self.pending_restore = before
+                node = pixel_node()
+                if node is None or S.auto_on == "never":
+                    self.usb_seen = node is not None   # seen but "never": if set back to "plug" it is not new
+                if self.state["camera"] and not self.lock.locked() and self.source == "wifi":
+                    async with self.lock:
+                        if node or await asyncio.to_thread(adb_usb_serial):
+                            log("cable plugged in: switching from Wi-Fi to USB")
+                            await self.format(self.state["mode"])
+                        elif await asyncio.to_thread(wifi_active):
+                            self.wifi_restarts = 0
+                        elif time.monotonic() - self.last_webcam_attempt > restart_pause(self.wifi_restarts):
+                            self.last_webcam_attempt = time.monotonic()
+                            self.wifi_restarts += 1
+                            log(f"Wi-Fi stream stopped: restart {self.wifi_restarts}")
+                            await self.power_on_wifi()
+                            if self.wifi_restarts >= 3:
+                                self.message = ("The phone no longer sends a picture: check that it is on, "
+                                                "unlocked and on Wi-Fi. Retrying every minute.")
+                elif self.state["camera"] and not self.lock.locked():
+                    async with self.lock:
+                        if node and node != self.previous_node:
+                            log("phone back as webcam: reopening")
+                            await self.open_camera(node)
+                            await self.frame_picture()
+                            await self.audio_delay()
+                            self.message = "Camera reconnected."
+                        elif not node:
+                            self.previous_node = None
+                            now = time.monotonic()
+                            if now - self.last_webcam_attempt > 15:
+                                self.last_webcam_attempt = now
+                                await asyncio.to_thread(switch_to_webcam)
+                elif node and not self.usb_seen and S.auto_on != "never" and not self.lock.locked():
+                    # the cable was just plugged in: the camera turns on by itself, without touching the panel
+                    async with self.lock:
+                        self.usb_seen = True
+                        self.last_webcam_attempt = time.monotonic()
+                        if not self.state["camera"]:
+                            log("cable plugged in: turning the webcam on")
+                            await self.format(self.state.get("mode", "vertical"))
+                        else:
+                            await self.format(self.state["mode"])
+                if not self.mic_source:
+                    continue
+                self.mic_muted = bool((await self.obs.req("GetInputMute", {"inputName": self.mic_source})).get("inputMuted"))
+                now = time.monotonic()
+                self.mic_off_scene = False
+                if now - self.last_sound > 3 and not await self.mic_on_air():
+                    self.mic_off_scene = True   # normal silence: no reconnection, no "microphone lost"
+                    self.was_off_scene = True
+                    self.mic_reconnects = 0
+                    continue
+                if self.was_off_scene:   # back on air: the earlier silence does not count as a failure
+                    self.was_off_scene = False
+                    self.last_sound = now
+                if mic_needs_repair(now, self.last_meter, self.last_sound, self.last_repair):
+                    self.last_repair = now
+                    self.mic_reconnects = getattr(self, "mic_reconnects", 0) + 1
+                    log("microphone silent in OBS: reconnecting the source")
+                    # not "default": OBS would then follow the system default microphone instead of staying on the same one
+                    mic_name = S.mic_device or (await self.obs.req("GetInputSettings", {"inputName": self.mic_source}))["inputSettings"].get("device_id") or "default"
+                    await self.obs.req("SetInputSettings", {"inputName": self.mic_source, "inputSettings": {"device_id": "pixel-obs-reconnect"}})
+                    await asyncio.sleep(0.5)
+                    await self.obs.req("SetInputSettings", {"inputName": self.mic_source, "inputSettings": {"device_id": mic_name}})
+                    if self.mic_reconnects >= 3:
+                        # OBS lost access to the microphone (PipeWire restart): only restarting OBS gets it back.
+                        # We do not do it (OBS is never killed from here): we say so.
+                        self.mic_reconnects = 0
+                        log("three reconnections failed: OBS must be restarted")
+                        self.message = "The microphone is lost: close and reopen OBS (not while recording)."
+                    else:
+                        self.message = "Microphone reconnected."
+            except ObsError as e:
+                log("watch:", e)
+            except Exception as e:   # noqa: BLE001: the watch loop never stops
+                log("watch, unexpected error:", repr(e))
+
+    async def summary_async(self):
+        """/state: the phone state (adb) is read at most every 3 s and by one thread at a time, so that a slow or silent
+        adb does not fill the thread pool when several panels poll the service."""
+        now = time.monotonic()
+        if now - self.tel_at > 3 and not self.tel_pending:
+            self.tel_pending = True
+            try:
+                self.tel = await asyncio.to_thread(phone_detail)
+                self.tel_at = time.monotonic()
+            finally:
+                self.tel_pending = False
+        return self.summary(self.tel)
+
+    def summary(self, detail=None):
+        tel, phone_reason = detail or phone_detail()
+        now = time.monotonic()
+        obs = self.obs.ws is not None
+        mic_name = "?"
+        if not self.mic_source:
+            mic_name = "off"   # microphone not managed (none in the config)
+        elif obs and now - self.last_meter < 3:
+            mic_name = "ok" if now - self.last_sound < 3 else ("off_scene" if self.mic_off_scene else "silent")
+            if mic_name == "ok" and self.mic_muted:
+                mic_name = "muted"
+        return {"obs": obs, "camera": self.state["camera"], "mode": self.state["mode"],
+                "flipped": self.state["flipped"], "quarter": self.state.get("quarter", 0), "mirror": self.state["mirror"],
+                "phone": tel, "phone_reason": phone_reason, "mic": mic_name, "message": self.message}
+
+
+# ---------- picture / sound offset measurement ----------
+
+def latest_recording(folder=None):
+    """The last file recorded by OBS: in the recording folder OBS gives, else in the usual folders."""
+    root_dirs = ([Path(folder)] if folder else []) + [Path.home() / "Videos", Path.home() / "Videos/Camera", Path.home() / "Movies",
+                                                         Path.home() / "Recordings", Path.home() / "ObsRecordings"]
+    file_list = []
+    for root_dir in root_dirs:
+        for ext in ("mp4", "mkv", "mov"):
+            file_list.extend(root_dir.glob(f"*.{ext}"))
+    return max(file_list, key=lambda f: f.stat().st_mtime) if file_list else None
+
+
+
+MEASURE_HZ = 30   # comparison grid: one stream picture per step
+
+
+def _signals(file_path, hz=MEASURE_HZ):
+    """(sound onsets, stops of picture motion), one value per 1/hz s.
+
+    Sound: positive spectral flux (the energy rise of a clap).
+    Picture: a clap is heard when the hands touch, i.e. when their motion stops short: the drop in motion is tracked,
+    not the motion itself (which precedes contact and biased the result by -70 ms).
+    The Wi-Fi stream only brings about 18 real pictures per second and OBS repeats the others: a zero difference
+    does not mean "nothing moves", so the next picture's motion is spread over the gap."""
+    import numpy as np
+    sr = 48000
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", file_path, "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"],
+                         capture_output=True, timeout=300).stdout
+    w, h = 96, 96
+    vid = subprocess.run(["ffmpeg", "-v", "error", "-i", file_path, "-vf", f"fps={hz},scale={w}:{h},format=gray",
+                          "-f", "rawvideo", "-"], capture_output=True, timeout=300).stdout
+    a = np.frombuffer(raw, np.float32)
+    im = np.frombuffer(vid, np.uint8)
+    im = im[:len(im) // (w * h) * (w * h)].reshape(-1, h, w).astype(np.float32)
+    hop = sr // hz
+    n = min(len(im), len(a) // hop)
+    if n < 3 * hz:
+        return None, None
+    spec = np.abs(np.fft.rfft(a[:n * hop].reshape(n, hop) * np.hanning(hop), axis=1))
+    onsets = np.concatenate([[0.0], np.maximum(np.diff(np.log1p(spec * 10), axis=0), 0).sum(axis=1)])
+    gap = np.concatenate([[0.0], np.abs(np.diff(im[:n], axis=0)).mean(axis=(1, 2))])
+    real_frames = np.where(gap > 0.3)[0]
+    if len(real_frames) < 2:
+        return onsets, np.zeros(n)
+    motion = np.convolve(np.interp(np.arange(n), real_frames, gap[real_frames]), np.ones(3) / 3, "same")
+    stops = np.concatenate([[0.0], np.maximum(motion[:-1] - motion[1:], 0)])
+    return onsets, stops
+
+
+def offset(onsets, motion, hz=MEASURE_HZ, min_ms=-300, max_ms=1500):
+    """(picture lag in ms, correlation): the offset that best aligns picture motion with sound onsets.
+    Positive = the picture arrives after the sound."""
+    import numpy as np
+    n = min(len(onsets), len(motion))
+    o = np.asarray(onsets[:n], float)
+    m = np.asarray(motion[:n], float)
+    o = (o - o.mean()) / (o.std() + 1e-9)
+    m = (m - m.mean()) / (m.std() + 1e-9)
+    scores = []
+    for step in range(round(min_ms * hz / 1000), round(max_ms * hz / 1000) + 1):
+        if step >= 0:
+            c = float(np.mean(m[step:] * o[:n - step])) if step < n else 0.0
+        else:
+            c = float(np.mean(m[:step] * o[-step:]))
+        scores.append((c, step))
+    c, step = max(scores)
+    return round(step * 1000 / hz), c
+
+
+def measured_latency(file_path):
+    """How many milliseconds the picture arrives after the sound (negative = the picture is early).
+
+    Checked on a real clap recording: 700 ms measured, hand contact read frame by frame at 680-690 ms; the same file
+    corrected by 680 ms gives 33 ms. Precision: one frame (33 ms)."""
+    if not Path(file_path).exists():
+        return None, "file too short or unreadable"
+    onsets, motion = _signals(file_path)
+    if onsets is None:
+        return None, "file too short or unreadable"
+    if motion.max() < 1 or onsets.max() < 5 * (float(sorted(onsets)[len(onsets) // 2]) + 1e-6):
+        return None, "no clear claps: clap 5 times, loud and in view"
+    lag, c = offset(onsets, motion)
+    if c < 0.25:
+        return None, (f"unclear result (correlation {c:.2f}, needs 0.25): "
+                      "clap 5 times, loud and in view, at uneven intervals")
+    return lag, f"correlation {c:.2f}"
+
+# ---------- petit serveur HTTP (panneau + commandes) ----------
+
+def prefs_json():
+    """Settings shown by the Settings page (the loaded config, defaults included) and whether this is the first run.
+    During a Test `S` holds the on-screen values: the page always reads what is saved."""
+    cfg = S_SAVED or S
+    prefs = {k: getattr(cfg, k) for k in pc.EDITABLE}
+    prefs["mic_presets"] = pc._presets(cfg.mic_presets)   # what the page can display: a malformed preset is dropped
+    return {"settings": prefs, "first_run": cfg.first_run, "path": str(pc.config_path())}
+
+
+async def http(guard, reader, writer):
+    try:
+        line_ = (await asyncio.wait_for(reader.readline(), 5)).decode(errors="replace").strip()
+        meth, path_ = (line_.split(" ") + ["", ""])[:2]
+        length, payload, json_ok, host_name, origin_ = 0, b"", False, "", ""
+        while True:
+            header_line = await asyncio.wait_for(reader.readline(), 5)
+            if header_line in (b"\r\n", b"\n", b""):
+                break
+            if header_line.lower().startswith(b"content-length:"):
+                length = int(header_line.split(b":")[1].strip())
+            low = header_line.lower()
+            if low.startswith(b"content-type:") and low.split(b":", 1)[1].split(b";")[0].strip() == b"application/json":
+                json_ok = True   # a form on another site cannot post this type without a preflight
+            if low.startswith(b"host:"):
+                host_name = header_line.split(b":", 1)[1].strip().decode("latin-1")
+            if low.startswith(b"origin:"):
+                origin_ = header_line.split(b":", 1)[1].strip().decode("latin-1")
+        if length:
+            payload = await asyncio.wait_for(reader.readexactly(min(length, 1_000_000)), 5)
+        code, typ, body = 200, "application/json", b""
+        allowed_names = (S_SAVED or S).allowed_hosts
+        # cache first; a name unknown to the cache reads the tailnet name again, off the event loop, before refusing
+        host_ok = (not host_name or pc.host_allowed(host_name, allowed_names, own_names=pc._SELF_NAMES["names"])
+                   or await asyncio.to_thread(pc.host_allowed, host_name, allowed_names))
+        if not host_ok:
+            code, body = 421, b'{"ok": false, "message": "Unknown host name."}'   # a page rebinding its DNS to us
+        elif meth == "GET" and path_ in ("/", "/index.html"):
+            typ, body = "text/html; charset=utf-8", PANEL.read_bytes()
+            log("panel served")
+        elif meth == "GET" and path_ in FILES:
+            typ, body = FILES[path_][0], (PANEL.parent / FILES[path_][1]).read_bytes()
+        elif meth == "GET" and path_ == "/version":
+            typ, body = "text/plain", str(max(int((PANEL.parent / f).stat().st_mtime) for f in
+                                             (PANEL.name, "ui.css", "panel.css"))).encode()
+        elif meth == "GET" and path_ == "/state":
+            guard.last_panel_poll = time.monotonic()
+            body = json.dumps(await guard.summary_async()).encode()
+        elif meth == "GET" and path_ == "/api/config":
+            body = json.dumps(prefs_json()).encode()
+        elif meth == "GET" and path_ == "/api/devices":
+            body = json.dumps(await guard.list_devices()).encode()
+        elif meth == "POST" and origin_ and origin_.split("://", 1)[-1] != host_name:
+            code, body = 403, b'{"ok": false, "message": "Cross-site request refused."}'
+        elif meth == "POST" and path_ in ("/api/config", "/api/test") and not json_ok:
+            code, body = 415, b'{"ok": false, "message": "Send application/json."}'
+        elif meth == "POST" and path_ == "/api/config":
+            try:
+                msg = await guard.save_prefs(json.loads(payload or b"{}"))
+                body = json.dumps({"ok": True, "message": msg, **prefs_json()}).encode()
+            except Busy as e:
+                code, body = 409, json.dumps({"ok": False, "message": str(e)}).encode()
+            except (ValueError, TypeError) as e:
+                code, body = 400, json.dumps({"ok": False, "message": str(e)}).encode()
+        elif meth == "POST" and path_ == "/api/test":
+            try:
+                body = json.dumps({"ok": True, **await guard.trial(json.loads(payload or b"{}"))}).encode()
+            except Busy as e:
+                code, body = 409, json.dumps({"ok": False, "message": str(e)}).encode()
+            except ValueError as e:
+                code, body = 400, json.dumps({"ok": False, "message": str(e)}).encode()
+            except ObsError as e:
+                body = json.dumps({"ok": False, "message": str(e)}).encode()
+        elif meth == "POST" and path_ == "/panel":
+            open_panel(replacing=True)
+            body = b'{"ok": true}'
+        elif meth == "POST" and path_.startswith("/cmd/") and path_[5:] in COMMANDS:
+            try:
+                msg = await guard.commande(path_[5:], payload)
+                body = json.dumps({"ok": True, "message": msg}).encode()
+            except ObsError as e:
+                guard.message = str(e)
+                body = json.dumps({"ok": False, "message": str(e)}).encode()
+        else:
+            code, body = 404, b'{"ok": false}'
+        csv = "frame-ancestors 'self' " + " ".join(S.frame_ancestors)
+        writer.write(f"HTTP/1.1 {code} {'OK' if code == 200 else 'Error'}\r\nContent-Type: {typ}\r\nContent-Length: {len(body)}\r\n"
+                     "Cache-Control: no-store\r\n".encode()
+                     + f"Content-Security-Policy: {csv}\r\n".encode()
+                     + b"Connection: close\r\n\r\n" + body)
+        await writer.drain()
+    except (asyncio.TimeoutError, ConnectionError, asyncio.IncompleteReadError):
+        pass
+    except Exception as e:   # noqa: BLE001: a request that crashes answers 500, it is not left without a response
+        log("request:", repr(e))
+        try:
+            writer.write(b"HTTP/1.1 500 Error\r\nContent-Type: application/json\r\nContent-Length: 35\r\nConnection: close\r\n\r\n"
+                         b'{"ok": false, "message": "Failed."}')
+            await writer.drain()
+        except ConnectionError:
+            pass
+    finally:
+        writer.close()
+
+
+async def service():
+    guard = Guard()
+    server = await asyncio.start_server(lambda r, w: http(guard, r, w), "127.0.0.1", PORT)
+    log(f"pixel-obs: panel on http://127.0.0.1:{PORT}/")
+    async with server:
+        await asyncio.gather(guard.obs.run_loop(), guard.watch(), server.serve_forever())
+
+
+def window():
+    """Pixel camera window: the panel page in its own Qt window."""
+    import signal
+    from PyQt6.QtCore import QTimer, QUrl
+    from PyQt6.QtGui import QIcon
+    from PyQt6.QtWebEngineWidgets import QWebEngineView
+    from PyQt6.QtWidgets import QApplication
+
+    WINDOW_PID.parent.mkdir(parents=True, exist_ok=True)
+    WINDOW_PID.write_text(str(os.getpid()))
+    app = QApplication(sys.argv)
+    app.setApplicationName("Pixel camera")
+    app.setDesktopFileName("pixel-camera")
+    app.setWindowIcon(QIcon(str(PANEL.parent / "icon.svg")))
+    w = QWebEngineView()
+    w.setWindowTitle("Pixel camera")
+    w.resize(420, 920)
+    w.setMinimumWidth(340)
+    address = QUrl(f"http://127.0.0.1:{PORT}/")
+    # service not ready yet: retry instead of leaving Chromium's error page
+    w.loadFinished.connect(lambda ok: None if ok else QTimer.singleShot(2000, lambda: w.load(address)))
+    w.load(address)
+    signal.signal(signal.SIGTERM, lambda *_: app.quit())   # closed by the icon: the pid file is cleaned
+    ticker = QTimer()
+    ticker.timeout.connect(lambda: None)   # gives Python a chance to handle SIGTERM
+    ticker.start(500)
+    w.show()
+    try:
+        app.exec()
+    finally:
+        try:
+            if WINDOW_PID.read_text() == str(os.getpid()):
+                WINDOW_PID.unlink()
+        except OSError:
+            pass
+        del w   # the page before the application (otherwise Chromium complains on exit)
+
+
+def expose():
+    """Exposes the panel over Tailscale HTTPS (tailscale serve --https) on the expose_https port."""
+    https_port = S.expose_https
+    if not https_port:
+        sys.exit("expose_https is not set in the config: nothing to expose.")
+    res = subprocess.run(["tailscale", "serve", "--bg", f"--https={https_port}", f"http://127.0.0.1:{PORT}"],
+                         capture_output=True, text=True, timeout=180)
+    out = (res.stdout or "").strip() or (res.stderr or "").strip() or "Exposed."
+    print(out)
+    sys.exit(0 if res.returncode == 0 else 1)
+
+
+def client(cmd):
+    url = f"http://127.0.0.1:{PORT}/" + {"state": "state", "panel": "panel"}.get(cmd, f"cmd/{cmd}")
+    body = json.dumps({"file": sys.argv[2]}).encode() if len(sys.argv) > 2 else None
+    req = urllib.request.Request(url, data=body, method="GET" if cmd == "state" else "POST")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            print(r.read().decode())
+    except OSError as e:
+        sys.exit(f"pixel-obs service unreachable ({e}) : systemctl --user status pixel-obs")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        if sys.argv[1] == "window":
+            window()
+            sys.exit(0)
+        if sys.argv[1] == "expose":
+            expose()
+            sys.exit(0)
+        if sys.argv[1] not in COMMANDS + ("state", "panel"):
+            sys.exit(__doc__)
+        client(sys.argv[1])
+    else:
+        asyncio.run(service())

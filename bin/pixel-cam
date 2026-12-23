@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+"""pixel-cam: the camera of an Android phone as an OBS video source, over Wi-Fi or USB.
+The scrcpy server films with the chosen camera and sends raw H.264 through adb; ffmpeg repackages it as MPEG-TS on
+udp://127.0.0.1:23001, which OBS reads in the "Pixel" media source.
+No v4l2loopback needed (often blocked by Secure Boot).
+Usage:
+  pixel-cam on [--size 1920x1080] [--fps 30] [--facing back|front] [--rotate 0|90|180|270] [--bitrate auto]
+  pixel-cam off | status
+    pixel-cam doctor             # which adb path is fastest (wired relay, Wi-Fi, tailnet): measured rate and latency
+    pixel-cam orientation        # rotation to apply to the webcam picture for the phone position (0/90/180/270)
+    pixel-cam uvc-on | uvc-off   # native Android USB webcam mode (near instant picture, V4L2 source "Pixel USB")
+    pixel-cam run ...            # foreground (what `on` starts in a systemd user service)
+The phone must be reachable by adb: USB, or paired wireless debugging.
+"""
+import argparse
+import os
+import random
+import re
+import socket
+import subprocess
+import sys
+import time
+
+SCRCPY_VERSION = "5.0.1"
+JAR_PATH = os.path.expanduser(f"~/.local/share/phone-remote/scrcpy-server-v{SCRCPY_VERSION}.jar")
+JAR_URL = (f"https://github.com/Genymobile/scrcpy/releases/download/v{SCRCPY_VERSION}/"
+           f"scrcpy-server-v{SCRCPY_VERSION}")
+DEVICE_JAR = "/data/local/tmp/phone-remote-scrcpy.jar"
+UDP_URL = "udp://127.0.0.1:23001?pkt_size=1316"
+# adb relay: a wired machine on the same network (socat, port 5555 open) relaying to the phone over Wi-Fi. Between two
+# Wi-Fi machines, a router that isolates clients forces adb through a far relay (tailnet; about 100 ms and 6 Mb/s
+# measured) and the camera stream is throttled. Addresses come from config.json (relays).
+UNIT = "pixel-cam"
+STATE_DIR = os.path.expanduser("~/.local/share/pixel-cam")
+# Android cuts the camera when the screen turns off: keep the screen on while filming (longest timeout),
+# then restore the original setting.
+AWAKE_TIMEOUT = "2147483647"
+
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import pixelcommon as pc  # noqa: E402
+
+S = pc.load()   # ~/.config/pixel-camera/config.json over the defaults
+
+
+def relays():
+    """adb addresses to try before the tailnet, in order. PIXEL_CAM_RELAYS overrides config.json."""
+    return pc.relays_from_env(S.relays)
+
+
+RELAYS = relays()
+
+
+def adb_throughput(serial, mb=6):
+    """Real rate of the adb line, in Mb/s: what the path actually delivers, not what is asked of it."""
+    t0 = time.time()
+    r = adb(serial, "shell", f"dd if=/dev/zero bs=1M count={mb}", timeout=60)
+    return len(r.stdout) * 8 / (time.time() - t0) / 1_000_000
+
+
+def bitrate_auto(measure_mb):
+    """Rate to ask of the phone: 70 % of what the path sustains (cap 16 Mb/s). A stream asked above what the line
+    delivers comes in bursts: frozen picture."""
+    return max(4_000_000, min(16_000_000, int(measure_mb * 0.7 * 1_000_000)))
+
+
+def bitrate(v):
+    v = str(v).strip().upper()
+    mult = {"K": 1_000, "M": 1_000_000}.get(v[-1:], 1)
+    return int(float(v.rstrip("KM")) * mult)
+
+
+def adb(serial, *args, timeout=20):
+    """One adb command; if the phone or relay does not answer in time, an empty result (code 124) rather than an
+    exception."""
+    cmd = ["adb"] + (["-s", serial] if serial else []) + list(args)
+    try:
+        return subprocess.run(cmd, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, b"", b"")
+
+
+def unit_age():
+    """Seconds since the stream unit started (None if unknown)."""
+    out = subprocess.run(["systemctl", "--user", "show", "-p", "ActiveEnterTimestampMonotonic", "--value", UNIT],
+                         capture_output=True, text=True).stdout.strip()
+    try:
+        return time.monotonic() - int(out) / 1e6 if int(out) else None
+    except ValueError:
+        return None
+
+
+STARTUP_GRACE = 45   # s: rate measurement + server push + wake up before the first picture
+
+
+def ready_serials():
+    """Ready adb paths to the wanted phone: the configured one (phone_serial or phone_match), not "the first ready".
+    One phone appears once per path (USB, relay, Wi-Fi, tailnet)."""
+    listing = adb(None, "devices", "-l").stdout.decode()
+    devices = pc.parse_adb_devices(listing)
+    ready = [d["adb"] for d in devices if d["state"] == "device"]
+    return pc.filter_ready(ready, devices, S.phone_serial, S.phone_match, lambda a: pc.ro_serialno(a, use_negative_cache=False))
+
+
+def find_serial():
+    """The ready phone: the wired relay from config.json first, the tailnet as a last resort.
+
+    The relay is retried up to three times: otherwise one second of Wi-Fi dropout moves the stream to a far
+    Tailscale relay (about 280 ms round trip) in the middle of a take.
+    """
+    for _ in range(3):
+        for relay in RELAYS:
+            adb(None, "connect", relay, timeout=8)
+            # a connection can stay "device" while transferring nothing (0.0 Mb/s, black camera, while a new connection
+            # through the same relay works): if it does not answer, reconnect it
+            if adb(relay, "shell", "echo ok", timeout=5).stdout.strip() != b"ok":
+                adb(None, "disconnect", relay, timeout=8)
+                adb(None, "connect", relay, timeout=8)
+        ready = ready_serials()
+        # the same Wi-Fi connection sometimes appears twice (IP:port and mDNS name): keep IP:port
+        ready.sort(key=lambda s: (0 if s in RELAYS else (2 if s.startswith("100.") else 1), "._adb-tls" in s))
+        if ready:
+            if RELAYS and ready[0] in RELAYS:
+                # the tailnet stays in the adb list: if picked later, the stream drops at once
+                for other in ready[1:]:
+                    if other.startswith("100."):
+                        adb(None, "disconnect", other, timeout=8)
+            return ready[0]
+        for line in adb(None, "mdns", "services", timeout=8).stdout.decode().splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[1].rstrip(".") == "_adb-tls-connect._tcp":
+                adb(None, "connect", parts[2], timeout=8)
+        time.sleep(2)
+    wanted_serial = f" (phone_serial {S.phone_serial})" if S.phone_serial else ""
+    sys.exit(f"Phone{wanted_serial} not found by adb: plug it in over USB, or pair wireless debugging "
+             "(adb pair).")
+
+
+def ensure_jar(serial):
+    if not os.path.exists(JAR_PATH):
+        os.makedirs(os.path.dirname(JAR_PATH), exist_ok=True)
+        subprocess.run(["curl", "-sfL", "-o", JAR_PATH, JAR_URL], check=True)
+    size = str(os.path.getsize(JAR_PATH))
+    have = adb(serial, "shell", f"stat -c %s {DEVICE_JAR} 2>/dev/null").stdout.decode().strip()
+    if have != size:
+        adb(serial, "push", JAR_PATH, DEVICE_JAR, timeout=60)
+
+
+def keep_awake(serial, quick=False):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    saved = os.path.join(STATE_DIR, "screen_off_timeout")
+    cur = adb(serial, "shell", "settings get system screen_off_timeout").stdout.decode().strip()
+    if cur and cur != AWAKE_TIMEOUT and not os.path.exists(saved):
+        with open(saved, "w") as f:
+            f.write(cur)
+    adb(serial, "shell", f"settings put system screen_off_timeout {AWAKE_TIMEOUT}")
+    adb(serial, "shell", "input keyevent KEYCODE_WAKEUP")
+    if quick:
+        return   # restart after a cut mid-stream: the phone is already awake, the 4 s are skipped
+    # on wake up, face unlock holds the camera for a few seconds and the phone then refuses to open a second one
+    # ("system-wide limit for number of open cameras")
+    time.sleep(4)
+
+
+def release(serial):
+    """Closes the camera on the phone and restores the original screen timeout."""
+    adb(serial, "shell", "pkill -f video_source=camera")
+    saved = os.path.join(STATE_DIR, "screen_off_timeout")
+    if os.path.exists(saved):
+        adb(serial, "shell", f"settings put system screen_off_timeout {open(saved).read().strip()}")
+        os.remove(saved)
+
+
+def run(args):
+    """Restarts filming if the phone refuses the camera or if the stream drops.
+
+    After a cut mid-stream (the phone was already sending), the restart skips the rate measurement and the 4 s wake up
+    wait: the adb path was just measured and the phone is awake."""
+    failures = 0
+    quick, throughput = False, 0
+    while failures < 5:
+        started = time.time()
+        quick, throughput = run_once(args, quick, throughput)
+        failures = 0 if time.time() - started > 60 else failures + 1  # a stream that held resets the counter
+        time.sleep(3)
+    sys.exit("the phone camera could not start (5 attempts)")
+
+
+def run_once(args, quick=False, throughput=0):
+    """One stream attempt; returns (did it send pictures?, rate kept) for the next restart."""
+    serial = find_serial()
+    udp = S.udp or UDP_URL
+    asked = args.bitrate
+    if str(asked).lower() in ("auto", ""):
+        if quick and throughput:
+            print(f"fast restart: keeping the rate of the previous attempt ({throughput / 1e6:.0f} Mb/s)", flush=True)
+        else:
+            measure = adb_throughput(serial)
+            if measure <= 0:
+                print("the phone sends nothing through adb: connection remade", flush=True)
+                adb(None, "disconnect", serial, timeout=8)
+                return False, 0
+            throughput = bitrate_auto(measure)
+            print(f"adb path measured at {measure:.1f} Mb/s: asking for a {throughput / 1e6:.0f} Mb/s stream", flush=True)
+    ensure_jar(serial)
+    release(serial)  # a camera left open by a previous session blocks the new one
+    keep_awake(serial, quick)
+    scid = random.getrandbits(31)
+    listener = socket.create_server(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+    if adb(serial, "reverse", f"localabstract:scrcpy_{scid:08x}", f"tcp:{port}").returncode != 0:
+        sys.exit("adb tunnel failed")
+    params = [
+        f"scid={scid:08x}", "log_level=info", "audio=false", "control=false", "raw_stream=true",
+        "video_source=camera", f"camera_facing={args.facing}", f"camera_size={args.size}",
+        f"camera_fps={args.fps}", f"capture_orientation={args.rotate}", "video_codec=h264", "video_codec_options=i-frame-interval:int=1,low-latency:int=1,priority:int=0", f"video_bit_rate={bitrate(throughput)}",
+    ]
+    srv = subprocess.Popen(["adb", "-s", serial, "shell",
+                            f"CLASSPATH={DEVICE_JAR} app_process / com.genymobile.scrcpy.Server "
+                            f"{SCRCPY_VERSION} " + " ".join(params)])
+    listener.settimeout(20)
+    sent_ok = False
+    try:
+        video, _ = listener.accept()
+    except socket.timeout:
+        srv.terminate()
+        print("the phone did not open the camera (taken by another app?)", flush=True)
+        release(serial)
+        return False, throughput
+    # timestamp each picture on arrival (not picture n / fps): OBS schedules display from these timestamps and a
+    # fixed picture counter gave a 0.5 s clap offset (suspected cause)
+    ff = subprocess.Popen(["ffmpeg", "-loglevel", "warning", "-fflags", "+nobuffer",
+                           "-use_wallclock_as_timestamps", "1", "-f", "h264", "-i", "-",
+                           "-c", "copy", "-bsf:v", "dump_extra=freq=keyframe", "-flush_packets", "1", "-muxdelay", "0", "-muxpreload", "0",
+                           "-f", "mpegts", "-mpegts_flags", "resend_headers",
+                           udp], stdin=subprocess.PIPE)
+    print(f"camera {args.facing} {args.size} at {args.fps} fps from {serial} -> {udp.split('?')[0]}", flush=True)
+    heartbeat = os.path.join(STATE_DIR, "heartbeat")
+    last_heartbeat = 0.0
+    try:
+        while True:
+            data = video.recv(1 << 16)
+            if not data:
+                break
+            sent_ok = True
+            ff.stdin.write(data)
+            now = time.time()
+            if now - last_heartbeat > 1:
+                last_heartbeat = now
+                os.makedirs(STATE_DIR, exist_ok=True)
+                open(heartbeat, "w").write(f"{now} {serial}")
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass
+    finally:
+        for p in (ff, srv):
+            try:
+                p.terminate()
+            except Exception:
+                pass
+        adb(serial, "reverse", "--remove", f"localabstract:scrcpy_{scid:08x}")
+        release(serial)
+    return sent_ok, throughput
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Android phone camera to OBS (udp://127.0.0.1:23001).")
+    ap.add_argument("command", nargs="?", default="status", choices=["on", "off", "status", "run", "doctor", "uvc-on", "uvc-off", "orientation"])
+    ap.add_argument("--size", default=S.size)
+    ap.add_argument("--fps", type=int, default=S.fps)
+    ap.add_argument("--facing", default=S.facing, choices=["back", "front"])
+    ap.add_argument("--bitrate", default="auto", help="auto = 70 %% of the rate measured on the adb path")
+    ap.add_argument("--rotate", default="90", choices=["0", "90", "180", "270"],
+                    help="picture rotation (180 if the phone lies horizontally the other way round)")
+    args = ap.parse_args()
+    active = subprocess.run(["systemctl", "--user", "is-active", "-q", UNIT]).returncode == 0
+    if args.command == "doctor":
+        for relay in RELAYS:
+            adb(None, "connect", relay, timeout=8)
+        ready = ready_serials()
+        if not ready:
+            sys.exit("no phone reachable by adb: plug it in over USB, or pair wireless debugging")
+        print(f"{len(ready)} adb path(s) to the phone, fastest first:")
+        scores = []
+        for serial in ready:
+            t0 = time.time()
+            adb(serial, "shell", "echo ok", timeout=10)
+            rtt = (time.time() - t0) * 1000
+            t0 = time.time()
+            r = adb(serial, "shell", "dd if=/dev/zero bs=1M count=10", timeout=60)
+            mbps = len(r.stdout) * 8 / (time.time() - t0) / 1_000_000
+            scores.append((rtt, mbps, serial))
+        for rtt, mbps, serial in sorted(scores):
+            print(f"  {serial:26} round trip {rtt:6.0f} ms   rate {mbps:6.1f} Mb/s")
+        print(f"the stream asks for the wanted rate (--bitrate): a slower path gives a choppy picture")
+        return
+    if args.command == "run":
+        run(args)
+    elif args.command == "orientation":
+        # last accelerometer reading (gravity shows on the axis pointing up); the webcam mode picture is always
+        # landscape: phone upright = 90, lying = 0 or 180, upside down = 270
+        out = adb(find_serial(), "shell", "dumpsys sensorservice", timeout=10).stdout.decode(errors="ignore")
+        x = y = None
+        block = out.split("Accelerometer: last")
+        if len(block) > 1:
+            for line in block[1].splitlines()[1:]:
+                m = re.match(r"\s*\d+ \(ts=[^)]*\)\s*(-?[\d.]+),\s*(-?[\d.]+),", line)
+                if not m:
+                    break
+                x, y = float(m.group(1)), float(m.group(2))
+        if x is None:
+            sys.exit("accelerometer unreadable")
+        if abs(y) >= abs(x):
+            print(90 if y > 0 else 270)
+        else:
+            print(0 if x < 0 else 180)
+    elif args.command in ("uvc-on", "uvc-off"):
+        # the phone must be on USB; the command also works over Wi-Fi (wireless adb)
+        serial = find_serial()
+        fn = "uvc" if args.command == "uvc-on" else ""
+        if fn and active:  # the two modes fight for the camera (webcam mode cuts and restarts in a loop)
+            subprocess.run(["systemctl", "--user", "stop", UNIT], capture_output=True)
+            release(serial)
+        adb(serial, "shell", f"svc usb setFunctions {fn}".strip())
+        time.sleep(3)
+        print("USB webcam mode on (source \"Pixel USB\" in OBS)" if fn else "USB webcam mode off")
+    elif args.command == "on":
+        age = None
+        try:
+            age = time.time() - float(open(os.path.join(STATE_DIR, "heartbeat")).read().split()[0])
+        except (OSError, ValueError, IndexError):
+            pass
+        starting_up = unit_age() if active else None
+        if active and ((age is not None and age < 10) or (age is None and starting_up is not None and starting_up < STARTUP_GRACE)):
+            print("already active")
+            return
+        if active:
+            # the unit runs but no picture for more than 10 s (or ever, past the grace period): the phone cut the
+            # camera, start over instead of saying "already active"
+            print("unit running but no more pictures" + (f" for {age:.0f} s" if age is not None else "") + ": restarting")
+            subprocess.run(["systemctl", "--user", "stop", UNIT], capture_output=True)
+        try:
+            os.remove(os.path.join(STATE_DIR, "heartbeat"))   # the heartbeat of an old stream would look like a failure
+        except OSError:
+            pass
+        subprocess.run(["systemd-run", "--user", f"--unit={UNIT}", "--collect", "-q",
+                        os.path.abspath(__file__), "run", "--size", args.size, "--fps", str(args.fps),
+                        "--facing", args.facing, "--bitrate", args.bitrate, "--rotate", args.rotate], check=True)
+        time.sleep(7)
+        ok = subprocess.run(["systemctl", "--user", "is-active", "-q", UNIT]).returncode == 0
+        print("phone camera active (source \"Pixel\" in OBS)" if ok else
+              "failed: journalctl --user -u pixel-cam")
+    elif args.command == "off":
+        subprocess.run(["systemctl", "--user", "stop", UNIT], capture_output=True)
+        try:
+            release(find_serial())
+        except SystemExit:
+            pass
+        print("stopped")
+    else:
+        # "active" only if the unit runs AND pictures arrive: otherwise the guard believes the stream is alive while
+        # OBS has received nothing for minutes.
+        age = None
+        try:
+            age = time.time() - float(open(os.path.join(STATE_DIR, "heartbeat")).read().split()[0])
+        except (OSError, ValueError, IndexError):
+            pass
+        starting_up = unit_age() if active else None
+        if active and age is None and starting_up is not None and starting_up < STARTUP_GRACE:
+            print("starting")
+        elif active and age is None:
+            print("unit running, no picture since start")
+        elif active and age > 8:
+            print(f"unit running, no picture for {age:.0f} s")
+        elif active:
+            print("active")
+        else:
+            print("stopped")
+
+
+if __name__ == "__main__":
+    main()

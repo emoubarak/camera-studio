@@ -1,0 +1,92 @@
+# camera-studio
+
+A recording studio in the browser for Linux, for people who film themselves playing or talking: cameras (webcams or an Android phone), microphones, a loop station, and an optional panel that drives an Android phone camera inside OBS.
+
+Two parts share the repository and can be installed separately.
+
+| Part | What it is | Page |
+| --- | --- | --- |
+| `app/` | Camera app: films with up to two cameras, records takes, loop station. No OBS needed. | `http://127.0.0.1:8728/` |
+| `bin/`, `obs/` | `pixel-obs` service and `pixel-cam`: puts an Android phone camera into OBS and keeps it there. | `http://127.0.0.1:8726/` |
+
+## Features
+
+Camera app:
+
+- One or two cameras, side by side or picture in picture, horizontal or vertical.
+- Takes written as `.mov` (H.264, 30 fps, 24-bit PCM) or `.wav` in `~/Videos/Camera`, with each microphone and the loops also saved as separate tracks.
+- Markers during a take (key `K`), pause, trash.
+- Sound presets: as recorded, music (-14 LUFS), podcast (-16 LUFS).
+- Loop station: free or tempo mode, count-in, metronome, undo, saved loops in `~/Music/Guitar Looper`, recovery of unsaved loops after a crash.
+- Latency calibration with chirps (sound round trip) and with five hand claps (picture against sound).
+
+OBS half:
+
+- Vertical or horizontal phone camera, over USB (Android webcam mode) or Wi-Fi (scrcpy server over adb).
+- Microphone selection, gain, noise suppression and limiter applied to OBS.
+- Watches the camera and the microphone and reconnects them when they stop.
+- A Lua script for OBS that keeps the latency of the Wi-Fi source constant.
+
+## Requirements
+
+- Linux with PipeWire. Package names below are Fedora's.
+- Camera app: `gcc pipewire-devel python3-gobject python3-numpy python3-aiohttp gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-libav gstreamer1-plugin-openh264 pulseaudio-utils pipewire-utils v4l-utils ffmpeg`
+- OBS half: OBS Studio with obs-websocket, `android-tools` (adb), `ffmpeg`, `python3-websockets`, `python3-numpy`, `curl`; `python3-pyqt6-webengine` for the panel window (a browser also works); `socat` for the optional adb relay.
+- Phone: Android with USB webcam mode for the USB path, or adb over USB or wireless debugging for the Wi-Fi path. Tested on a Pixel 8 Pro.
+
+## Install and use
+
+Camera app, from the clone:
+
+```sh
+app/install.sh
+```
+
+It builds the C engine, installs a systemd user service and, if Tailscale is installed, serves the page over HTTPS on port 8727. Then open `http://127.0.0.1:8728/`.
+
+OBS half:
+
+```sh
+./install.sh          # --no-obs, --relays, --relay-to, --expose-https: see the top of the script
+```
+
+It links `pixel-obs` and `pixel-cam` into `~/.local/bin`, writes `~/.config/pixel-camera/config.json` if there is none, and enables the service when OBS is running. Open `http://127.0.0.1:8726/` and pick the phone, camera and microphone.
+
+```sh
+pixel-obs vertical    # vertical | horizontal | rotate | flip | mirror | off | measure | state
+pixel-cam doctor      # which adb path to the phone is fastest
+```
+
+Every setting and its default is in `config/example-config.json` and `bin/pixelcommon.py`.
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tests    # OBS, the phone and adb are simulated
+python3 app/tests/test_pixel.py          # who stops the phone stream, simulated
+```
+
+`tests/test_clip_frames.py` needs PyGObject, GStreamer and ffmpeg and is skipped without them.
+
+The other scripts in `app/tests/` use a real PipeWire session with virtual devices and are run by hand: `test_engine.py`, `web.py OUTDIR`, `sync.py`, `endurance.py`.
+
+## Design choices
+
+- **The loop engine is in C** (`app/engine.c`), one PipeWire filter that reads the microphones and plays the loops on the same clock. A layer is placed using the measured round trip delay, so layers stay on the grid with any headphones. The audio callback works in preallocated buffers; a separate thread writes the take to disk. Python loads it with ctypes and builds it on first run.
+- **Sound and picture are recorded apart** and joined at the end from their timestamps on the same system clock. Each camera has its own GStreamer pipeline, so a camera that stops does not stop the other one or the recording.
+- **The page captures nothing.** The computer owns the devices; the browser receives a preview and sends commands over a WebSocket that checks the `Origin` header.
+- **Bluetooth microphones are not listed**, because opening one turns Bluetooth headphones into a mono headset.
+- **OBS is driven from outside** through obs-websocket, so a problem in the service does not freeze OBS. A Lua script calling the frontend from a timer did.
+- **The one Lua script** forces a single FFmpeg decoder thread and no frame queue on the Wi-Fi source: otherwise each network hiccup added delay that was not recovered.
+
+## Known limits
+
+- Linux only. Written for one user per machine; neither page has a login. Keep them on `127.0.0.1` or on a private network you trust.
+- The Lua script sets the FFmpeg thread count for the whole OBS process, for decoders opened after it.
+- `pixel-cam` downloads the scrcpy server from its GitHub release on first use and does not verify a checksum.
+- Wireless adb gives full control of the phone to whoever can reach it; the optional relay listens on one address that you choose.
+- Freeing or resizing a loop buffer waits 60 ms for the audio thread instead of using a handshake.
+
+## License
+
+MIT, see `LICENSE`. The Inter font in `app/web/fonts` and `obs/fonts` is under the SIL Open Font License (`OFL.txt` next to it). scrcpy (Apache 2.0) is downloaded at run time and not included.

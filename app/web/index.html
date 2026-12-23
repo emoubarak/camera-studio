@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Camera</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="ui.css">
+<link rel="stylesheet" href="camera.css">
+<script type="module" src="camera.js"></script>
+</head>
+<body tabindex="-1">
+<header>
+  <div class="tabs" role="tablist" aria-label="View">
+    <button role="tab" id="tab-camera" data-tab="camera" aria-controls="p-camera" type="button"><svg viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="3"/><path d="M16 11l5-3v8l-5-3z"/></svg>Camera</button>
+    <button role="tab" id="tab-loop" data-tab="loop" aria-controls="p-loop" type="button"><svg viewBox="0 0 24 24"><path d="M17 3l3 3-3 3M20 6H8a4 4 0 0 0-4 4v1M7 21l-3-3 3-3M4 18h12a4 4 0 0 0 4-4v-1"/></svg>Loop</button>
+  </div>
+  <span class="sp"></span>
+  <button class="b" id="pauseb" type="button" hidden title="Pause the take, then go on in the same file"><span>Pause</span><kbd>P</kbd></button>
+  <button class="b" id="markb" type="button" hidden title="Put a marker here: a chapter in the file, and a line in markers.txt"><span>Marker</span><kbd>K</kbd></button>
+  <button class="b rec" id="film" type="button" hidden><i></i><span>Record</span><kbd>V</kbd></button>
+  <button class="b ic" id="gear" type="button" title="Settings" aria-label="Settings"><svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg></button>
+</header>
+<div id="banner" role="status" hidden><span></span><button class="b" type="button"></button></div>
+<main>
+  <section class="left">
+    <div class="stage" id="stage">
+      <canvas id="pic" aria-label="Camera picture" role="img"></canvas>
+      <p id="nocam" hidden>Pick a camera below.<br>With “No camera”, only the sound is recorded.</p>
+      <canvas id="ring" aria-hidden="true"></canvas>
+      <p id="camtext" role="status" hidden></p>
+      <div id="rectag" hidden><i></i><span></span></div>
+    </div>
+    <div class="devs">
+      <label><span>Camera</span><select id="cam"></select></label>
+      <label><span>Microphone</span><select id="mic"></select></label>
+    </div>
+    <div class="lv">
+      <span id="lvl" class="lab">Mic level</span><div class="bar" aria-hidden="true"><i></i></div>
+      <label class="lab" for="gain">Gain</label><input id="gain" type="range" min="0" max="1" step="0.01"><output id="gainv" class="lab"></output>
+    </div>
+    <div class="lv" id="lv2" hidden><span id="lvl2" class="lab">Second mic level</span><div class="bar" aria-hidden="true"><i></i></div>
+      <label class="lab" for="gain2">Gain</label><input id="gain2" type="range" min="0" max="1" step="0.01"><output id="gainv2" class="lab"></output></div>
+  </section>
+  <section class="panel" id="p-camera" role="tabpanel" aria-labelledby="tab-camera">
+    <div class="scroll">
+      <h2>Format</h2>
+      <div class="sg" data-set="fmt"><button type="button" data-v="horizontal" title="1920 × 1080">Horizontal</button><button type="button" data-v="vertical" title="1080 × 1920">Vertical</button></div>
+      <h2>Cameras</h2>
+      <div class="sg" data-set="layout"><button type="button" data-v="single">One</button><button type="button" data-v="side">Side by side</button><button type="button" data-v="corner">Corner</button></div>
+      <div class="two" id="row2"><select id="cam2" aria-label="Second camera"></select><button class="b ic" id="swap" type="button" title="Swap the two cameras" aria-label="Swap the two cameras"><svg viewBox="0 0 24 24"><path d="M7 7h13l-4-4M17 17H4l4 4"/></svg></button></div>
+      <div id="adj"></div>
+      <div class="hd"><h2>Last takes <span id="room"></span></h2><button class="b ic sm" id="dir" type="button" title="Show the folder on the computer" aria-label="Show the folder on the computer"><svg viewBox="0 0 24 24"><path d="M3 18V6h6l2 2h10v10z"/></svg></button></div>
+      <ul id="takes"></ul>
+      <button class="b" id="oldtakes" type="button" aria-controls="takes" hidden></button>
+    </div>
+    <button class="big red" id="bigfilm" type="button"><span>Record</span><small>Space</small></button>
+  </section>
+  <section class="panel" id="p-loop" role="tabpanel" aria-labelledby="tab-loop" hidden>
+    <div class="two"><select id="out" aria-label="Headphones or speakers"></select><button class="b" id="save" type="button">Save</button><button class="b" id="open" type="button">Open</button></div>
+    <div class="sg" data-set="mode"><button type="button" data-v="free" title="Your first loop sets the length">Free length</button><button type="button" data-v="tempo" title="Count-in, then an exact number of bars">Tempo</button></div>
+    <div id="tempo">
+      <div class="nums"><label>BPM<input type="number" data-num="bpm" min="40" max="220"></label><label>Beats per bar<input type="number" data-num="beats" min="2" max="7"></label><label>Bars<input type="number" data-num="bars" min="1" max="16"></label></div>
+      <label class="sw"><span>Metronome while playing <kbd>M</kbd></span><input type="checkbox" data-sw="metronome"></label>
+    </div>
+    <div class="scroll"><p id="empty">No loop yet.<br><br>Press Space and play a pattern. Press Space again at the end: it repeats. Then Space again to stack another one, and sing over it as long as you like.</p><ul id="layers"></ul></div>
+    <div class="vols"><label for="loopvol">Loops</label><input type="range" id="loopvol" data-vol="loopvol" min="0" max="1.5" step="0.05"><label for="micvol">Live in the recording</label><input type="range" id="micvol" data-vol="micvol" min="0" max="1.5" step="0.05"></div>
+    <p id="hint" role="status"></p>
+    <button class="big" id="press" type="button"><span>Record a loop</span><small>Space</small></button>
+    <div class="tr"><button class="b" id="play" type="button"><span>Play</span><small>Enter</small></button><button class="b" id="undo" type="button"><span>Undo</span><small>Backspace</small></button><button class="b" id="clear" type="button"><span>Clear all</span><small>Delete</small></button></div>
+  </section>
+</main>
+<div id="toasts" role="status" aria-live="polite"></div>
+<div id="off" role="alert" hidden>Connecting to the computer…</div>
+
+<dialog id="d-settings"><h2>Settings</h2>
+  <h3>Sound of the takes</h3>
+  <div class="sg" data-set="sound"><button type="button" data-v="raw">As recorded</button><button type="button" data-v="music">Music</button><button type="button" data-v="podcast">Podcast</button></div>
+  <p class="why" id="soundwhy"></p>
+  <label class="sw"><span>Second microphone<em>A guest, or a guitar: its own track</em></span><select id="mic2" aria-label="Second microphone"></select></label>
+  <h3>Picture and sound</h3>
+  <label class="sw" id="l-d0"><span>Camera delay (ms)<em>Raise it if the picture comes after the sound</em></span><input type="number" id="d0" min="-500" max="2000" step="10"></label>
+  <label class="sw" id="l-d1"><span>Second camera delay (ms)</span><input type="number" id="d1" min="-500" max="2000" step="10"></label>
+  <button class="b wide" id="bmeas" type="button">Measure with five claps…</button><p class="why" id="measwhy"></p>
+  <div class="sw"><span>Pixel lens (Wi-Fi)</span><div class="sg" data-set="facing"><button type="button" data-v="back">Back</button><button type="button" data-v="front">Front</button></div></div>
+  <h3>Loop</h3>
+  <label class="sw"><span>Film each loop<em>Each layer gets its own video, saved next to its sound</em></span><input type="checkbox" data-sw="loopfilm"></label>
+  <label class="sw"><span>Count-in before the first loop<em>Tempo mode: one bar of clicks in your headphones</em></span><input type="checkbox" data-sw="countin"></label>
+  <label class="sw"><span>Hear my microphone<em>Late on Bluetooth: leave it off there</em></span><input type="checkbox" data-sw="monitor"></label>
+  <label class="sw"><span>Headphone delay (ms)<em id="latinfo"></em></span><input type="number" id="lat" min="0" max="900"></label>
+  <button class="b wide" id="bcal" type="button">Calibrate…</button>
+  <div class="foot"><button class="b pri" data-close type="button">Done</button></div></dialog>
+<dialog id="d-calibrate"><h2>Measure the headphone delay</h2><ol><li>Turn the headphone volume up to a normal level.</li><li>Put the headphones down near the microphone, one earpiece turned towards it. Do not hold them: handling noise covers the chirps.</li><li>Press Start and keep quiet for 8 seconds of chirps.</li></ol><div class="foot"><button class="b" data-close type="button">Cancel</button><button class="b pri" id="gocal" type="button">Start</button></div></dialog>
+<dialog id="d-measure"><h2>Measure the camera delay</h2><ol><li>Stand so that your hands are in the picture.</li><li>Press Start, then clap five times, loud, at uneven intervals.</li><li>It stops by itself after 12 seconds.</li></ol><div class="foot"><button class="b" data-close type="button">Cancel</button><button class="b pri" id="gomeas" type="button">Start</button></div></dialog>
+<dialog id="d-take" class="wide"><h2 id="tk-name"></h2><p class="why" id="tk-info"></p><div id="tk-media"></div>
+  <div class="dl" id="tk-dl"></div>
+  <div class="foot"><button class="b del" id="tk-trash" type="button">Move to the trash</button><span class="sp"></span><button class="b" id="tk-show" type="button">Show on the computer</button><button class="b pri" data-close type="button">Done</button></div></dialog>
+<dialog id="d-open"><h2>Open saved loops</h2><p id="lose" class="why"></p><ul id="saved"></ul><div class="foot"><button class="b" data-close type="button">Cancel</button></div></dialog>
+</body>
+</html>

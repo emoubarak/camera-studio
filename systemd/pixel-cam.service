@@ -1,0 +1,11 @@
+[Unit]
+Description=pixel-cam: phone camera stream to OBS (udp://127.0.0.1:23001)
+
+[Service]
+# install.sh links bin/pixel-cam into ~/.local/bin
+ExecStart=%h/.local/bin/pixel-cam run --size 1920x1080 --fps 30 --facing back --bitrate 16M --rotate 0
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

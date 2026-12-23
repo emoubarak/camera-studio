@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="en" translate="no">
+<head>
+<meta charset="utf-8">
+<meta name="google" content="notranslate">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pixel camera</title>
+<!-- Camera panel served by pixel-obs: browser, embedding page or Qt window (`pixel-obs window`). Relative URLs, so it
+     also works behind a reverse proxy. -->
+<meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="ui.css">
+<link rel="stylesheet" href="panel.css">
+</head>
+<body>
+<main class="wrap" id="view-main">
+  <header><h1>Pixel camera</h1><span class="pill idle" id="camera">Loading…</span>
+    <button class="btn icon ghost" id="open-settings" aria-label="Settings" title="Settings" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></button></header>
+  <section class="card" aria-labelledby="t-cam">
+    <h2 id="t-cam">Turn on the camera</h2>
+    <div class="duo">
+      <button class="mode" data-cmd="vertical" id="b-vertical" aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="3" width="10" height="18" rx="2.5"/></svg>Vertical<small>Phone upright · 9:16</small></button>
+      <button class="mode" data-cmd="horizontal" id="b-horizontal" aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="7" width="18" height="10" rx="2.5"/></svg>Horizontal<small>Phone sideways · 16:9</small></button>
+    </div>
+    <button class="btn bad full" data-cmd="off" id="off"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v9M6.5 7a8 8 0 1 0 11 0"/></svg>Turn off camera</button>
+  </section>
+  <section class="card" aria-labelledby="t-img">
+    <h2 id="t-img">Adjust the picture</h2>
+    <div class="trio">
+      <button class="tool" data-cmd="rotate"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v4.5h-4.5"/></svg>Rotate 90°<small id="l-quarter">now 0°</small></button>
+      <button class="tool" data-cmd="flip" id="b-flip" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 20V4M4 8l4-4 4 4M16 4v16M12 16l4 4 4-4"/></svg>Flip 180°<small id="l-flip">off</small></button>
+      <button class="tool" data-cmd="mirror" id="b-mirror" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M9 7l-6 10h6zM15 7l6 10h-6z"/></svg>Mirror<small id="l-mirror">off</small></button>
+    </div>
+  </section>
+  <section class="card" aria-labelledby="t-state">
+    <h2 id="t-state">Connections</h2>
+    <dl>
+      <div><dt>OBS</dt><dd><span class="pill idle" id="obs">Loading…</span></dd></div>
+      <div><dt>Phone</dt><dd><span class="pill idle" id="phone">Loading…</span></dd></div>
+      <div><dt>Microphone</dt><dd><span class="pill idle" id="mic">Loading…</span></dd></div>
+    </dl>
+  </section>
+  <section class="card sync" aria-labelledby="t-sync">
+    <h2 id="t-sync">Sound and picture sync</h2>
+    <p>OBS records for 12 s. Clap 5 times in front of the camera, at uneven intervals.</p>
+    <button class="btn full" data-cmd="measure"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h3l3-8 5 16 3-8h4"/></svg>Measure sync</button>
+  </section>
+</main>
+<main class="wrap" id="view-settings" hidden>
+  <header><button class="btn icon ghost" id="back" aria-label="Back to the controls" title="Back"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
+    <h1 id="t-settings" tabindex="-1">Settings</h1></header>
+  <p class="err" id="s-err" role="alert"></p>
+  <p class="card welcome" id="welcome" hidden><b>Welcome.</b> Four short steps: your phone, your camera, your microphone, then a test. You can change all of this later from the gear icon.</p>
+  <nav class="wiz" id="wiz" aria-label="Setup steps" hidden>
+    <span id="wiz-n" role="status"></span>
+    <span class="wiz-dots" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+  </nav>
+  <section class="card" aria-labelledby="t-phone">
+    <h2 id="t-phone">Phone</h2>
+    <div class="field"><label for="s-phone">Phone to use</label><select id="s-phone"></select>
+      <p class="hint" id="h-phone"></p></div>
+    <div class="field"><span class="lbl" id="l-facing">Phone camera over Wi-Fi</span>
+      <div class="seg" role="group" aria-labelledby="l-facing" data-key="facing"><button type="button" data-v="back">Back</button><button type="button" data-v="front">Front</button></div></div>
+  </section>
+  <section class="card" aria-labelledby="t-camera">
+    <h2 id="t-camera">Camera</h2>
+    <div class="field"><label for="s-camera">Camera</label><select id="s-camera"></select>
+      <p class="hint" id="h-camera"></p></div>
+    <div class="field"><label for="s-size">Resolution</label><select id="s-size"></select></div>
+    <div class="field"><span class="lbl" id="l-fps">Frames per second</span>
+      <div class="seg" role="group" aria-labelledby="l-fps" data-key="fps" data-num="1"><button type="button" data-v="15">15</button><button type="button" data-v="24">24</button><button type="button" data-v="30">30</button><button type="button" data-v="60">60</button></div></div>
+    <div class="field"><span class="lbl" id="l-format">Default mode</span>
+      <div class="seg" role="group" aria-labelledby="l-format" data-key="format"><button type="button" data-v="vertical">Vertical</button><button type="button" data-v="horizontal">Horizontal</button></div>
+      <p class="hint">Used when the camera turns on by itself and no mode was picked before.</p></div>
+    <div class="field"><span class="lbl" id="l-auto">Turn the camera on by itself</span>
+      <div class="seg" role="group" aria-labelledby="l-auto" data-key="auto_on"><button type="button" data-v="plug">When plugged in</button><button type="button" data-v="always">Also at start</button><button type="button" data-v="never">Never</button></div>
+      <p class="hint">“When plugged in”: only when the camera appears after Pixel camera started, so a webcam that is always there stays off until you turn it on.</p></div>
+    <div class="field"><span class="lbl" id="l-canvas">Vertical mode in OBS</span>
+      <div class="seg" role="group" aria-labelledby="l-canvas" data-key="canvas"><button type="button" data-v="profile">Own OBS profile</button><button type="button" data-v="current">Change my canvas</button></div>
+      <p class="hint">“Own OBS profile” leaves your profile as it is: Vertical switches to a profile called “Pixel camera vertical” (with your recording folder and format), Horizontal switches back. “Change my canvas” resizes the profile you are using.</p></div>
+    <div class="field"><span class="lbl" id="l-rot">Wi-Fi picture rotation</span>
+      <div class="seg" role="group" aria-labelledby="l-rot" data-key="wifi_rotation" data-num="1"><button type="button" data-v="0">0°</button><button type="button" data-v="90">90°</button><button type="button" data-v="180">180°</button><button type="button" data-v="270">270°</button></div>
+      <p class="hint">Only for the phone over Wi-Fi: try another angle if its picture is sideways or upside down (USB is not affected).</p></div>
+  </section>
+  <section class="card" aria-labelledby="t-mic">
+    <h2 id="t-mic">Microphone</h2>
+    <div class="field"><label for="s-mic">Input device</label><select id="s-mic"></select>
+      <p class="hint" id="h-mic"></p></div>
+    <div class="field mic-opt"><span class="lbl" id="l-gain">Make the voice louder</span>
+      <div class="seg" role="group" aria-labelledby="l-gain" id="seg-gain"></div></div>
+    <div class="field mic-opt switches">
+      <label class="chk"><input type="checkbox" id="s-ns"> Noise suppression</label>
+      <label class="chk"><input type="checkbox" id="s-lim"> Limiter (keeps loud sounds from distorting)</label></div>
+  </section>
+  <section class="card test" aria-labelledby="t-test" id="card-test">
+    <h2 id="t-test">Test</h2>
+    <p class="hint">Uses what is on screen and saves nothing. Listens to the microphone for a few seconds and shows the camera picture. If the camera is off, it is turned on for the test and turned off again.</p>
+    <div class="row-btns"><button class="btn full" id="test" type="button">Test the microphone and camera</button></div>
+    <p class="hint" id="h-test" hidden></p>
+    <div id="test-out" hidden>
+      <img id="test-img" alt="Picture from the camera" hidden>
+      <div class="meter" id="test-meter" hidden><div class="bar"><i id="test-bar"></i></div><span id="test-db"></span></div>
+      <ul id="test-notes"></ul></div>
+  </section>
+  <div class="actions"><p id="s-ok" role="status"></p><button class="btn pri full" id="save" type="button">Save</button>
+    <div class="wiz-nav" id="wiz-nav" hidden><button class="btn" id="wiz-back" type="button">Back</button><button class="btn pri" id="wiz-next" type="button">Next</button></div>
+    <button class="btn ghost" id="refresh" type="button">Refresh the lists</button></div>
+</main>
+<p id="message" role="status" hidden></p>
+<script>
+const $ = (id) => document.getElementById(id);
+const buttons = [...document.querySelectorAll("button[data-cmd]")];
+let busy = false, local = null, serviceStopped = false;   // local: answer to the last command
+function setPill(id, text, cls) {
+  const e = $(id);
+  if (e.textContent !== text) e.textContent = text;
+  e.className = "pill " + (cls || "idle");
+}
+function say(text, bad) {
+  const m = $("message");
+  if (m.textContent !== (text || "")) m.textContent = text || "";
+  m.hidden = !text;
+  m.classList.toggle("bad", !!bad);
+}
+async function poll() {
+  let e;
+  try {
+    const r = await fetch("state", { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status);
+    e = await r.json();
+  } catch (err) {
+    serviceStopped = true;
+    buttons.forEach((x) => { x.disabled = true; if (x.hasAttribute("aria-pressed")) x.setAttribute("aria-pressed", "false"); });
+    obsOpen = false; if (!vSet.hidden) testState();
+    setPill("camera", "Service stopped", "bad");
+    for (const id of ["obs", "phone", "mic"]) setPill(id, "Unknown");
+    if (!busy) say("The pixel-obs service is not answering. It retries by itself; restart it with: systemctl --user restart pixel-obs", true);
+    return;
+  }
+  if (serviceStopped) { serviceStopped = false; local = null; if (!busy) buttons.forEach((x) => (x.disabled = false)); }
+  obsOpen = !!e.obs; if (!vSet.hidden) testState();
+  setPill("camera", !e.obs ? "OBS not open" : e.camera ? "Camera on" : "Camera off", !e.obs ? "warn" : e.camera ? "ok" : "idle");
+  setPill("obs", e.obs ? "Connected" : "Not open", e.obs ? "ok" : "warn");
+  const [tel, telc] = {
+    webcam: ["USB, webcam mode", "ok"],
+    usb: [e.camera ? "USB, switching to webcam…" : "USB, normal mode", e.camera ? "run" : "warn"],
+    wifi: ["Wi-Fi, no cable", "ok"],
+    absent: /^several/.test(e.phone_reason || "") ? ["Several phones: choose one in Settings", "warn"] : ["Unreachable (USB and Wi-Fi)", e.camera ? "bad" : "idle"] }[e.phone] || ["Unknown", "idle"];
+  setPill("phone", tel, telc);
+  const [mic, micc] = { ok: ["Sound coming in", "ok"], silent: ["No sound, reconnecting…", "bad"],
+    muted: ["Muted in OBS", "warn"], off_scene: ["Not in the live scene", "warn"], off: ["Not set up", "idle"] }[e.mic] || ["Waiting for OBS", "idle"];
+  setPill("mic", mic, micc);
+  for (const m of ["vertical", "horizontal"]) $("b-" + m).setAttribute("aria-pressed", String(!!(e.obs && e.camera && e.mode === m)));
+  $("b-mirror").setAttribute("aria-pressed", String(!!e.mirror));
+  $("b-flip").setAttribute("aria-pressed", String(!!e.flipped));
+  $("l-quarter").textContent = `now ${e.quarter ? "+" + 90 * e.quarter : 0}°`;
+  $("l-flip").textContent = e.flipped ? "on" : "off";
+  $("l-mirror").textContent = e.mirror ? "on" : "off";
+  if (busy) say(e.message || "Working…");
+  else say(e.message, local && local.bad && local.text === e.message);   // the service keeps its message for 20 s
+}
+for (const b of buttons) b.addEventListener("click", async () => {
+  busy = true; local = null;
+  buttons.forEach((x) => (x.disabled = true));
+  b.classList.add("busy"); b.setAttribute("aria-busy", "true");
+  say("Working…");
+  try {
+    const r = await fetch("cmd/" + b.dataset.cmd, { method: "POST" });
+    const j = await r.json();
+    local = { text: j.message || (j.ok ? "Done." : "Failed."), bad: !j.ok };
+  } catch (err) {
+    local = { text: "The pixel-obs service is not answering.", bad: true };
+  }
+  busy = false;
+  buttons.forEach((x) => (x.disabled = false));
+  b.classList.remove("busy"); b.removeAttribute("aria-busy"); b.focus();
+  say(local.text, local.bad);
+  poll();
+});
+// ---------- Settings: hidden if the service is older than the page (no /api/config) ----------
+const DEFAULT_GLOB = "/dev/v4l/by-id/usb-Google_Pixel*-video-index0";
+const vMain = $("view-main"), vSet = $("view-settings"), gear = $("open-settings");
+let cfg = null, devs = null, obsOpen = false, testing = false;
+let presets = {}, micPrev = "";   // gain / noise / limiter remembered per microphone
+const sameDeep = (a, b) => { const n = (x) => JSON.stringify(x, (k, v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort()) : v)); return n(a) === n(b); };
+const FRESH = { gain_db: null, noise_suppression: false, limiter: false };
+function stash() { if (micPrev) presets[micPrev] = { gain_db: gainGet(), noise_suppression: $("s-ns").checked, limiter: $("s-lim").checked }; }
+function onMic() {
+  stash();
+  const dev = $("s-mic").value; micPrev = dev;
+  if (dev) { const p = presets[dev] || FRESH; gainSeg(p.gain_db); $("s-ns").checked = p.noise_suppression; $("s-lim").checked = p.limiter; }
+  micOptionsEnabled();
+}
+// first run: one card at a time
+const STEPS = ["t-phone", "t-camera", "t-mic", "card-test"], wiz = { on: false, n: 0 };
+const stepEl = (i) => (i === 3 ? $("card-test") : $(STEPS[i]).closest("section"));
+function showStep(n, focus) {
+  wiz.n = Math.max(0, Math.min(3, n));
+  STEPS.forEach((_, i) => { stepEl(i).hidden = wiz.on && i !== wiz.n; });
+  $("wiz").hidden = !wiz.on; $("wiz-nav").hidden = !wiz.on;
+  $("save").hidden = wiz.on && wiz.n !== 3; $("refresh").hidden = false;
+  $("wiz-back").hidden = wiz.n === 0; $("wiz-next").hidden = wiz.n === 3;
+  $("save").textContent = wiz.on ? "Save and finish" : "Save";
+  $("wiz-n").textContent = wiz.on ? `Step ${wiz.n + 1} of 4` : "";
+  document.querySelectorAll(".wiz-dots i").forEach((d, i) => d.classList.toggle("on", i <= wiz.n));
+  if (focus) (wiz.n === 3 ? $("t-test") : $(STEPS[wiz.n])).setAttribute("tabindex", "-1"), (wiz.n === 3 ? $("t-test") : $(STEPS[wiz.n])).focus();
+}
+$("wiz-next").addEventListener("click", () => showStep(wiz.n + 1, true));
+$("wiz-back").addEventListener("click", () => showStep(wiz.n - 1, true));
+const GAINS = [null, 6, 10, 14];
+function fill(sel, base, items, current) {
+  sel.replaceChildren();
+  const all = [...base, ...items];
+  if (current !== undefined && current !== null && !all.some((x) => x.value === current))
+    all.push({ value: current, label: `(not connected) ${current.split("/").pop()}` });
+  for (const x of all) { const o = document.createElement("option"); o.value = x.value; o.textContent = x.label; sel.append(o); }
+  sel.value = current ?? "";
+}
+function segSet(group, value) {
+  for (const b of group.querySelectorAll("button")) {
+    const on = (group.dataset.num ? Number(b.dataset.v) : b.dataset.v) === value;
+    b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on));
+  }
+}
+function segGet(group) {
+  const b = group.querySelector("button.on");
+  return b ? (group.dataset.num ? Number(b.dataset.v) : b.dataset.v) : undefined;
+}
+function gainSeg(value) {
+  const g = $("seg-gain"), list = GAINS.includes(value) ? GAINS : [...GAINS, value];
+  g.replaceChildren();
+  for (const v of list) {
+    const b = document.createElement("button");
+    b.type = "button"; b.dataset.v = v === null ? "" : String(v);
+    b.textContent = v === null ? "Off" : `${v > 0 ? "+" : ""}${v} dB`;
+    const on = v === value; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on));
+    g.append(b);
+  }
+}
+function gainGet() {
+  const b = $("seg-gain").querySelector("button.on");
+  return b && b.dataset.v !== "" ? Number(b.dataset.v) : null;
+}
+function micOptionsEnabled() {
+  const on = $("s-mic").value !== "";
+  for (const e of document.querySelectorAll(".mic-opt input, .mic-opt button")) e.disabled = !on;
+  document.querySelectorAll(".mic-opt").forEach((e) => e.classList.toggle("off", !on));
+  $("h-mic").textContent = on ? (devs && devs.mics_from === "pipewire" ? "This list comes from the system: OBS has no microphone source to ask yet." : "")
+    : "No microphone chosen: Pixel camera adds no device, no sync delay and no filter. What it already set in OBS stays until you remove it there.";
+}
+function render() {
+  const c = cfg.settings;
+  $("welcome").hidden = !cfg.first_run;
+  const phones = (devs ? devs.phones : []).map((p) => ({ value: p.serial, label: `${p.label} (${p.via.join(" + ").replace("wifi", "Wi-Fi").replace("usb", "USB")})` }));
+  fill($("s-phone"), [{ value: "", label: "Any phone adb finds (automatic)" }], phones, c.phone_serial);
+  $("h-phone").textContent = !devs ? "" : phones.length ? ""
+    : "No phone found. Plug it in with USB and allow USB debugging, or pair it for wireless debugging, then refresh.";
+  const cams = (devs ? devs.cameras : []).map((x) => ({ value: x.value, label: x.label }));
+  fill($("s-camera"), [{ value: DEFAULT_GLOB, label: "Phone in USB webcam mode (automatic)" }], cams, c.camera_glob);
+  $("h-camera").textContent = !devs ? "" : cams.length ? "" : "No other USB camera found. A phone shows up here once it is plugged in and in webcam mode.";
+  const sizes = ["1280x720", "1920x1080", "3840x2160"].map((v) => ({ value: v, label: v.replace("x", " × ") }));
+  fill($("s-size"), sizes, [], c.size);
+  const mics = (devs ? devs.mics : []).map((x) => ({ value: x.value, label: x.label }));
+  fill($("s-mic"), [{ value: "", label: "None (leave the microphone alone)" }], mics, c.mic_device);
+  segSet(document.querySelector('[data-key="facing"]'), c.facing);
+  segSet(document.querySelector('[data-key="fps"]'), c.fps);
+  segSet(document.querySelector('[data-key="format"]'), c.format);
+  segSet(document.querySelector('[data-key="wifi_rotation"]'), c.wifi_rotation);
+  segSet(document.querySelector('[data-key="canvas"]'), c.canvas);
+  segSet(document.querySelector('[data-key="auto_on"]'), c.auto_on);
+  presets = JSON.parse(JSON.stringify(c.mic_presets || {})); micPrev = c.mic_device;
+  const p = (c.mic_device && presets[c.mic_device]) || { gain_db: c.mic_gain_db, noise_suppression: c.mic_noise_suppression, limiter: c.mic_limiter };
+  gainSeg(p.gain_db);
+  $("s-ns").checked = !!p.noise_suppression; $("s-lim").checked = !!p.limiter;
+  micOptionsEnabled();
+  wiz.on = !!cfg.first_run; showStep(wiz.on ? wiz.n : 0, false);
+}
+function formValues() {
+  stash();
+  return { mic_presets: JSON.parse(JSON.stringify(presets)), auto_on: segGet(document.querySelector('[data-key="auto_on"]')), phone_serial: $("s-phone").value, camera_glob: $("s-camera").value, size: $("s-size").value,
+    mic_device: $("s-mic").value, facing: segGet(document.querySelector('[data-key="facing"]')),
+    fps: segGet(document.querySelector('[data-key="fps"]')), format: segGet(document.querySelector('[data-key="format"]')),
+    wifi_rotation: segGet(document.querySelector('[data-key="wifi_rotation"]')), canvas: segGet(document.querySelector('[data-key="canvas"]')), mic_gain_db: gainGet(),
+    mic_noise_suppression: $("s-ns").checked, mic_limiter: $("s-lim").checked };
+}
+async function loadDevices() {
+  $("refresh").disabled = true;
+  try {
+    const r = await fetch("api/devices", { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status);
+    devs = await r.json();
+    $("s-err").textContent = "";
+  } catch (err) {
+    devs = null;
+    $("s-err").textContent = "Could not read the phone, camera and microphone lists. Use “Refresh the lists” to try again.";
+  }
+  $("refresh").disabled = false;
+  if (cfg) { const keep = formValues(); render(); applyForm(keep); }
+}
+function applyForm(v) {   // a refresh keeps what the user already picked
+  const sel = (id, val) => {   // a choice that is no longer in the list stays, marked, next to the others
+    const e = $(id);
+    if (val && ![...e.options].some((o) => o.value === val)) {
+      const o = document.createElement("option"); o.value = val; o.textContent = `(not connected) ${val.split("/").pop()}`; e.append(o);
+    }
+    e.value = val;
+  };
+  sel("s-phone", v.phone_serial); sel("s-camera", v.camera_glob); sel("s-size", v.size); sel("s-mic", v.mic_device);
+  for (const k of ["facing", "fps", "format", "wifi_rotation", "canvas", "auto_on"]) segSet(document.querySelector(`[data-key="${k}"]`), v[k]);
+  presets = JSON.parse(JSON.stringify(v.mic_presets || {})); micPrev = v.mic_device;
+  gainSeg(v.mic_gain_db); $("s-ns").checked = v.mic_noise_suppression; $("s-lim").checked = v.mic_limiter; micOptionsEnabled();
+}
+async function loadSettings() {
+  try {
+    const r = await fetch("api/config", { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status);   // 404: service older than this page
+    cfg = await r.json();
+  } catch (err) { cfg = null; gear.hidden = true; return false; }
+  gear.hidden = false;
+  return true;
+}
+function testState() {
+  const b = $("test"), h = $("h-test");
+  const why = testing ? "" : !obsOpen ? "OBS is not open: open it, then test." : "";
+  b.disabled = testing || !!why; h.textContent = why; h.hidden = !why;
+  $("save").disabled = testing;   // the service refuses a Save while a test runs
+}
+async function openSettings() {
+  if (!cfg && !(await loadSettings())) return;
+  vMain.hidden = true; vSet.hidden = false; location.hash = "settings";
+  render();
+  $("t-settings").focus();
+  loadDevices();
+  testState();
+}
+function closeSettings(focusGear = true) {
+  vSet.hidden = true; vMain.hidden = false; history.replaceState(null, "", location.pathname + location.search);
+  if (focusGear && !gear.hidden) gear.focus();
+}
+gear.addEventListener("click", openSettings);
+$("back").addEventListener("click", () => closeSettings());
+document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && !vSet.hidden) closeSettings(); });
+$("refresh").addEventListener("click", loadDevices);
+$("s-mic").addEventListener("change", onMic);
+for (const g of [...document.querySelectorAll(".seg[data-key]"), $("seg-gain")]) g.addEventListener("click", (ev) => {
+  const b = ev.target.closest("button"); if (!b || b.disabled) return;
+  for (const x of g.querySelectorAll("button")) { x.classList.toggle("on", x === b); x.setAttribute("aria-pressed", String(x === b)); }
+});
+$("save").addEventListener("click", async () => {
+  const now = formValues(), changed = {};
+  for (const k of Object.keys(now)) if (!sameDeep(now[k], cfg.settings[k])) changed[k] = now[k];
+  $("s-err").textContent = ""; $("s-ok").textContent = "";
+  if (!Object.keys(changed).length && !cfg.first_run) { $("s-ok").textContent = "Nothing to save: no setting was changed."; return; }
+  const wasFirst = cfg.first_run, b = $("save"); b.disabled = true; b.setAttribute("aria-busy", "true"); $("s-ok").textContent = "Saving…";
+  try {
+    const r = await fetch("api/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(changed) });
+    const j = await r.json();
+    if (!r.ok || !j.ok) { $("s-ok").textContent = ""; $("s-err").textContent = j.message || "The settings were refused."; }
+    else { cfg = j; $("welcome").hidden = true; $("s-ok").textContent = "Settings saved."; if (wasFirst) closeSettings(); }
+  } catch (err) { $("s-ok").textContent = ""; $("s-err").textContent = "The pixel-obs service is not answering: nothing was saved."; }
+  b.disabled = false; b.removeAttribute("aria-busy"); b.focus(); poll();
+});
+$("test").addEventListener("click", async () => {
+  testing = true; testState(); const b = $("test"); b.classList.add("busy"); b.setAttribute("aria-busy", "true"); say("Testing…");
+  const label = b.textContent; b.textContent = "Testing… (a few seconds)";
+  let j;
+  try { const r = await fetch("api/test", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(formValues()) }); j = await r.json(); }
+  catch (err) { j = { ok: false, message: "The pixel-obs service is not answering." }; }
+  testing = false; b.textContent = label; b.classList.remove("busy"); b.removeAttribute("aria-busy"); testState();
+  const out = $("test-out"), notes = $("test-notes"); notes.replaceChildren();
+  out.hidden = false;
+  if (!j.ok) { say(j.message, true); out.hidden = true; return; }
+  say("");
+  $("test-img").hidden = !j.image; if (j.image) $("test-img").src = j.image;
+  $("test-meter").hidden = !j.mic;
+  if (j.mic) {
+    const db = j.mic.db, pct = db === null ? 0 : Math.max(0, Math.min(100, (db + 60) / 60 * 100));
+    $("test-bar").style.width = pct + "%"; $("test-bar").dataset.state = j.mic.state;
+    $("test-db").textContent = j.mic.state === "off_air" ? "Not heard: the microphone is not in the live scene" : j.mic.state === "silent" ? "No sound" : j.mic.state === "loud" ? `Too loud, the signal clips (${db} dB)` : `Sound is coming in (${db} dB)`;
+  }
+  for (const n of j.notes || []) { const li = document.createElement("li"); li.textContent = n; notes.append(li); }
+  b.focus();
+});
+(async () => {
+  if (await loadSettings() && (cfg.first_run || location.hash === "#settings")) openSettings();
+})();
+// new version of the panel served by pixel-obs: reload (never during a command)
+let version = null;
+async function checkVersion() {
+  try {
+    const r = await fetch("version", { cache: "no-store" });
+    if (!r.ok) return;
+    const v = (await r.text()).trim();
+    if (version === null) version = v; else if (v !== version && !busy) location.reload();
+  } catch (err) {}
+}
+poll();
+checkVersion();
+setInterval(poll, 1500);
+setInterval(checkVersion, 5000);
+</script>
+</body>
+</html>

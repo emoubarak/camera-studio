@@ -1,0 +1,14 @@
+[Unit]
+Description=adb relay to the phone: the OBS machine is on Wi-Fi and the router isolates Wi-Fi clients, so a wired machine relays adb to the phone
+After=network-online.target
+
+[Service]
+# adb gives control of the phone: a single listen address, chosen in relay.env (RELAY_BIND)
+Environment=RELAY_BIND=127.0.0.1
+EnvironmentFile=-%h/.config/pixel-camera/relay.env
+ExecStart=/usr/bin/socat TCP-LISTEN:5555,bind=${RELAY_BIND},fork,reuseaddr TCP:${PHONE_ADB_HOST}:${PHONE_ADB_PORT}
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
