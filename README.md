@@ -29,20 +29,33 @@ OBS half:
 
 ## Requirements
 
-- Linux with PipeWire. Package names below are Fedora's.
+- Linux with PipeWire and Python 3.12 or later. Package names below are Fedora's.
 - Camera app: `gcc pipewire-devel python3-gobject python3-numpy python3-aiohttp gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-libav gstreamer1-plugin-openh264 pulseaudio-utils pipewire-utils v4l-utils ffmpeg`
 - OBS half: OBS Studio with obs-websocket, `android-tools` (adb), `ffmpeg`, `python3-websockets`, `python3-numpy`, `curl`; `python3-pyqt6-webengine` for the panel window (a browser also works); `socat` for the optional adb relay.
 - Phone: Android with USB webcam mode for the USB path, or adb over USB or wireless debugging for the Wi-Fi path. Tested on a Pixel 8 Pro.
 
-## Install and use
+## Install
 
-Camera app, from the clone:
+No Python environment is created: the app uses the system Python, which provides PyGObject.
+
+From the clone:
+
+```sh
+ln -s "$PWD/camera-studio" ~/.local/bin/camera-studio
+camera-studio install            # config and user units, nothing started
+camera-studio doctor
+camera-studio install --enable   # start the Camera app
+```
+
+`app/install.sh` does the same for the Camera app in one go, builds the engine and, if Tailscale is installed, serves it over HTTPS:
 
 ```sh
 app/install.sh
 ```
 
-Optional settings, in `~/.config/camera.env` (then `systemctl --user restart camera`):
+## Configuration
+
+`~/.config/camera-studio/config.toml` (`CAMERA_STUDIO_HOME` moves the folder, `CAMERA_STUDIO_CONFIG` names the file) holds `port`, `origins`, `frames`, `labels`, `mic_gain` and `obs` (also install the `pixel-obs` service). The variables below win over it. They can be set in `~/.config/camera.env` (then `systemctl --user restart camera`):
 
 | Variable | Effect |
 | --- | --- |
@@ -51,7 +64,9 @@ Optional settings, in `~/.config/camera.env` (then `systemctl --user restart cam
 | `CAMERA_LABELS` | Camera names in the list: `part of the V4L2 name=Label;...` |
 | `CAMERA_MIC_GAIN` | `part of the device name=60;...`: show that microphone's preamp gain (volume in dB + 60). |
 
-The installer builds the C engine, installs a systemd user service and, if Tailscale is installed, serves the page over HTTPS on port 8727. Then open `http://127.0.0.1:8728/`.
+## Use
+
+`camera-studio serve` runs the Camera app in a terminal; `camera-studio --help` lists every verb. Open `http://127.0.0.1:8728/`.
 
 OBS half:
 
@@ -74,8 +89,6 @@ Every setting and its default is in `config/example-config.json` and `bin/pixelc
 - Owns recording, the loop station, and keeping the phone camera and microphone connected in OBS.
 - Does not edit video, stream or publish.
 - The camera app needs no OBS. The OBS half needs OBS with obs-websocket.
-- Works with a phone over `adb` if present. Without one, the camera app uses webcams.
-- Works with Tailscale if present, to serve the pages over HTTPS. Without it, they stay on `127.0.0.1`.
 
 ## Data sources
 
@@ -85,6 +98,13 @@ Links checked 2026-12-24.
 - Android camera: the phone over USB (webcam mode) or [adb](https://developer.android.com/tools/adb), with the [scrcpy](https://github.com/Genymobile/scrcpy) server over Wi-Fi.
 - OBS state and control: local [obs-websocket](https://github.com/obsproject/obs-websocket).
 - scrcpy server file: downloaded from its GitHub release on first use.
+
+## Works with
+
+- Works with a phone over `adb` if present; without it, the camera app uses webcams.
+- Works with OBS Studio and obs-websocket if present; without it, the camera app is unaffected.
+- Works with Tailscale if present, to serve the pages over HTTPS; without it, they stay on `127.0.0.1`.
+- Works with a dashboard that frames the pages (`frames`); without one, the pages stand alone.
 
 ## Tests
 

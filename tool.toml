@@ -1,0 +1,6 @@
+name = "camera-studio"
+summary = "Recording studio in the browser: cameras, microphones, loop station, phone camera in OBS."
+command = "camera-studio"
+skill = "skills/camera-studio"
+approvals = false
+engine = false

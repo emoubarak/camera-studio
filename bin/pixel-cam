@@ -22,10 +22,10 @@ import sys
 import time
 
 SCRCPY_VERSION = "5.0.1"
-JAR_PATH = os.path.expanduser(f"~/.local/share/phone-remote/scrcpy-server-v{SCRCPY_VERSION}.jar")
+JAR_PATH = os.path.expanduser(f"~/.local/share/camera-studio/scrcpy-server-v{SCRCPY_VERSION}.jar")
 JAR_URL = (f"https://github.com/Genymobile/scrcpy/releases/download/v{SCRCPY_VERSION}/"
            f"scrcpy-server-v{SCRCPY_VERSION}")
-DEVICE_JAR = "/data/local/tmp/phone-remote-scrcpy.jar"
+DEVICE_JAR = "/data/local/tmp/camera-studio-scrcpy.jar"
 UDP_URL = "udp://127.0.0.1:23001?pkt_size=1316"
 # adb relay: a wired machine on the same network (socat, port 5555 open) relaying to the phone over Wi-Fi. Between two
 # Wi-Fi machines, a router that isolates clients forces adb through a far relay (tailnet; about 100 ms and 6 Mb/s

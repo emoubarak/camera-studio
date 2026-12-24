@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""camera-studio: a recording studio in the browser for people who film themselves on Linux.
+
+  serve          run the Camera app (cameras, takes, loop station) on 127.0.0.1
+  obs [ARGS]     the OBS half: same as pixel-obs
+  cam [ARGS]     the phone camera stream: same as pixel-cam
+
+Config: ~/.config/camera-studio/config.toml (CAMERA_STUDIO_HOME moves the folder, CAMERA_STUDIO_CONFIG names the file).
+The OBS half keeps its own file, ~/.config/pixel-camera/config.json, which its panel writes.
+"""
+import argparse
+import importlib.util
+import os
+import shutil
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path[:0] = [str(ROOT / "app"), str(ROOT / "bin")]
+import settings  # noqa: E402
+import verbs  # noqa: E402
+
+TEMPLATE = """# camera-studio configuration. Every key is optional. Variables of ~/.config/camera.env win over this file.
+# port = 8728
+# origins = ""      # extra origins allowed to open the page's WebSocket (your HTTPS address)
+# frames = ""       # origins allowed to frame the page (a dashboard of yours)
+# labels = ""       # "part of the V4L2 name=Label;..."
+# mic_gain = ""     # "part of the device name=60;..."
+# obs = false       # also install the OBS half's service (pixel-obs)
+"""
+DEFAULTS = {"port": 8728, "origins": "", "frames": "", "labels": "", "mic_gain": "", "obs": False}
+LINKS = {"camera-server": "app/server.py", "pixel-obs": "bin/pixel-obs", "pixel-cam": "bin/pixel-cam"}
+
+
+def link_folder():
+    return Path.home() / ".local" / "bin"
+
+
+def link(cfg):
+    link_folder().mkdir(parents=True, exist_ok=True)
+    for name, target in LINKS.items():
+        path = link_folder() / name
+        if os.path.lexists(path):
+            if path.resolve() != ROOT / target:
+                print(f"link kept (points elsewhere): {path}")
+            continue
+        path.symlink_to(ROOT / target)
+        print(f"linked: {path}")
+
+
+def unlink():
+    for name, target in LINKS.items():
+        path = link_folder() / name
+        if path.is_symlink() and path.resolve() == ROOT / target:
+            path.unlink()
+            print(f"link removed: {path}")
+
+
+def checks(cfg):
+    """Static only: no device, phone or OBS is opened (`pixel-cam doctor` probes the phone)."""
+    out = []
+    for tool, why in (("ffmpeg", "takes and phone stream"), ("gcc", "builds the loop engine"),
+                      ("adb", "phone camera"), ("pw-cli", "PipeWire")):
+        out.append(("ok" if shutil.which(tool) else "warning", tool, why if shutil.which(tool) else f"missing: {why}"))
+    system = "/usr/bin/python3"
+    missing = [m for m in ("aiohttp", "gi", "numpy", "websockets")
+               if not (os.path.exists(system) and _has_module(system, m))]
+    out.append(("warning", "python modules", f"{system} lacks: {', '.join(missing)}") if missing
+               else ("ok", "python modules", "aiohttp, gi, numpy, websockets"))
+    return out
+
+
+def _has_module(python, module):
+    import subprocess
+    code = f"import importlib.util, sys; sys.exit(importlib.util.find_spec('{module}') is None)"
+    return subprocess.run([python, "-c", code], capture_output=True).returncode == 0
+
+
+def shown(cfg):
+    app = {k: os.environ.get(variable) or cfg[k] for k, variable in settings.KEYS.items()}
+    out = {"app": app, "obs_service": cfg["obs"]}
+    if importlib.util.find_spec("pixelcommon"):
+        import pixelcommon
+        out["obs"] = vars(pixelcommon.load())
+    return out
+
+
+def tool(cfg=None):
+    units = {"camera.service": (ROOT / "systemd" / "camera.service").read_text()}
+    enable = ["camera.service"]
+    obs = cfg.get("obs") if cfg else False
+    if obs:
+        units["pixel-obs.service"] = (ROOT / "systemd" / "pixel-obs.service").read_text()
+        enable.append("pixel-obs.service")
+    return verbs.Tool("camera-studio", str(Path(__file__).resolve()), TEMPLATE, DEFAULTS, units, tuple(enable),
+                      checks, link, unlink, shown)
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] in (["obs"], ["cam"]):
+        program = str(ROOT / "bin" / ("pixel-" + argv[0]))
+        os.execv(program, [program, *argv[1:]])
+    ap = argparse.ArgumentParser(prog="camera-studio", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="command", required=True)
+    sub.add_parser("serve", help="run the Camera app in this terminal")
+    sub.add_parser("obs", help="OBS half (pixel-obs)")
+    sub.add_parser("cam", help="phone camera stream (pixel-cam)")
+    verbs.add_common_verbs(sub)
+    a = ap.parse_args(argv)
+    if a.command == "serve":
+        os.execv("/usr/bin/python3", ["/usr/bin/python3", str(ROOT / "app" / "server.py")])
+    current = tool()
+    try:
+        current = tool(current.load_config())
+    except SystemExit:
+        pass                                  # doctor reports it, the other verbs fail on load with status 2
+    if a.command == "uninstall":              # also a pixel-obs unit written while obs was on
+        current.units.setdefault("pixel-obs.service", "")
+        current.enable = ("camera.service", "pixel-obs.service")
+    return verbs.run_common_verb(current, a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

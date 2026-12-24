@@ -1134,7 +1134,7 @@ class Guard:
                 self.state["quarter"] = (self.state.get("quarter", 0) + 1) % 4
                 self.persist()
                 await self.frame_picture()
-                self.message = f"Picture rotated to +{90 * self.state["quarter"]}°."
+                self.message = f"Picture rotated to +{90 * self.state['quarter']}°."
             elif name_ == "flip":
                 self.state["flipped"] = not self.state["flipped"]
                 self.persist()
@@ -1509,7 +1509,7 @@ def window():
     w.setMinimumWidth(340)
     address = QUrl(f"http://127.0.0.1:{PORT}/")
     # service not ready yet: retry instead of leaving Chromium's error page
-    w.loadFinished.connect(lambda ok: None if ok else QTimer.singleShot(2000, lambda: w.load(address)))
+    w.loadFinished.connect(lambda ok: None if ok else QTimer.singleShot(2000, lambda: w.load(address)))  # noqa: F821 (w is deleted only after the event loop)
     w.load(address)
     signal.signal(signal.SIGTERM, lambda *_: app.quit())   # closed by the icon: the pid file is cleaned
     ticker = QTimer()

@@ -4,6 +4,8 @@ The web side lives in its own thread; every command is posted to the GLib loop t
 import asyncio, json, os, pathlib, signal, sys, threading, traceback
 R = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(R))
+import settings
+settings.apply()                                                # config.toml, before anything reads the environment
 from aiohttp import WSMsgType, web
 from gi.repository import GLib, GLibUnix
 from core import Core
