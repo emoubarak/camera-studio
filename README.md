@@ -47,10 +47,10 @@ camera-studio doctor
 camera-studio install --enable   # start the Camera app
 ```
 
-`app/install.sh` does the same for the Camera app in one go, builds the engine and, if Tailscale is installed, serves it over HTTPS:
+`app/install.sh` does the same for the Camera app in one go and builds the engine. With `--tailscale` it also records the tailnet name and serves the page over HTTPS:
 
 ```sh
-app/install.sh
+app/install.sh               # or: app/install.sh --tailscale
 ```
 
 ## Configuration
