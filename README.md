@@ -69,6 +69,23 @@ pixel-cam doctor      # which adb path to the phone is fastest
 
 Every setting and its default is in `config/example-config.json` and `bin/pixelcommon.py`.
 
+## Scope
+
+- Owns recording, the loop station, and keeping the phone camera and microphone connected in OBS.
+- Does not edit video, stream or publish.
+- The camera app needs no OBS. The OBS half needs OBS with obs-websocket.
+- Works with a phone over `adb` if present. Without one, the camera app uses webcams.
+- Works with Tailscale if present, to serve the pages over HTTPS. Without it, they stay on `127.0.0.1`.
+
+## Data sources
+
+Links checked 2026-12-24.
+
+- Cameras and microphones: local V4L2 and PipeWire devices.
+- Android camera: the phone over USB (webcam mode) or [adb](https://developer.android.com/tools/adb), with the [scrcpy](https://github.com/Genymobile/scrcpy) server over Wi-Fi.
+- OBS state and control: local [obs-websocket](https://github.com/obsproject/obs-websocket).
+- scrcpy server file: downloaded from its GitHub release on first use.
+
 ## Tests
 
 ```sh
