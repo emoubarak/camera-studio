@@ -42,7 +42,16 @@ Camera app, from the clone:
 app/install.sh
 ```
 
-It builds the C engine, installs a systemd user service and, if Tailscale is installed, serves the page over HTTPS on port 8727. Then open `http://127.0.0.1:8728/`.
+Optional settings, in `~/.config/camera.env` (then `systemctl --user restart camera`):
+
+| Variable | Effect |
+| --- | --- |
+| `CAMERA_ORIGINS` | Extra origins allowed to open the page's WebSocket (your HTTPS address). |
+| `CAMERA_FRAMES` | Origins allowed to frame the page, for a dashboard (`app/install.sh <origin>` sets it). The frame may also set the theme: the page posts `{hub: "ready"}`, the frame answers `{hub: "theme", theme: "light" or "dark" or "auto"}`. |
+| `CAMERA_LABELS` | Camera names in the list: `part of the V4L2 name=Label;...` |
+| `CAMERA_MIC_GAIN` | `part of the device name=60;...`: show that microphone's preamp gain (volume in dB + 60). |
+
+The installer builds the C engine, installs a systemd user service and, if Tailscale is installed, serves the page over HTTPS on port 8727. Then open `http://127.0.0.1:8728/`.
 
 OBS half:
 
@@ -54,6 +63,7 @@ It links `pixel-obs` and `pixel-cam` into `~/.local/bin`, writes `~/.config/pixe
 
 ```sh
 pixel-obs vertical    # vertical | horizontal | rotate | flip | mirror | off | measure | state
+pixel-obs migrate     # renamed config keys and state file of an earlier version (also automatic)
 pixel-cam doctor      # which adb path to the phone is fastest
 ```
 

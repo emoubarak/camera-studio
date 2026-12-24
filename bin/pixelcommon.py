@@ -2,7 +2,8 @@
 choice of the phone among the adb devices. Nothing here talks to OBS.
 
 Rule of the project: the tracked code is generic, everything personal lives in ~/.config/pixel-camera/config.json.
-Every key has a default, so a config written by an older version keeps working after `git pull`."""
+Every key has a default, so a config written by an older version keeps working after `git pull`; a renamed key or
+state file is read under its old name and rewritten by migrate_config() and migrate_state()."""
 import json
 import os
 import re
@@ -47,6 +48,58 @@ DEFAULTS = {
     "setup_done": False,               # True once the Settings page saved (hides the welcome message)
     "frame_ancestors": [],             # origins allowed to frame the panel (for example a dashboard on your network)
 }
+
+# Old name -> current name, in config.json and in the state file of pixel-obs.
+RENAMED_KEYS = {"source_c920": "source_second_webcam"}
+RENAMED_STATE_KEYS = {"retourne": "flipped", "quart": "quarter", "miroir": "mirror", "profil_avant": "previous_profile"}
+OLD_STATE_FILE = "etat.json"
+
+
+def renamed(data, table=RENAMED_KEYS):
+    """A copy of `data` with old key names replaced. The current name wins when both are there."""
+    out = dict(data)
+    for old, new in table.items():
+        if old in out:
+            value = out.pop(old)
+            out.setdefault(new, value)
+    return out
+
+
+def _write_json(path, data, indent=2):
+    """Atomic write that goes through a symlink (a config kept in another folder stays linked)."""
+    p = Path(os.path.realpath(path))
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=indent, ensure_ascii=False) + "\n")
+    os.replace(tmp, p)
+
+
+def migrate_config(path=None):
+    """Rewrites renamed keys in config.json, the previous file kept as config.json.before-rename.
+    True if the file changed."""
+    p = Path(path) if path else config_path()
+    raw, exists = read_raw(p)
+    if not exists or renamed(raw) == raw:
+        return False
+    backup = p.with_name(p.name + ".before-rename")
+    if not backup.exists():
+        backup.write_text(p.read_text())
+    _write_json(p, renamed(raw))
+    return True
+
+
+def migrate_state(state_path):
+    """etat.json (old name) -> `state_path`, keys renamed. Does nothing once `state_path` exists. True if migrated."""
+    new = Path(state_path)
+    old = new.with_name(OLD_STATE_FILE)
+    if new.exists():
+        return False
+    raw, exists = read_raw(old)
+    if not exists:
+        return False
+    _write_json(new, renamed(raw, RENAMED_STATE_KEYS), indent=None)
+    return True
+
 
 # Keys the settings page may change, with their check. A check returns the cleaned value or raises ValueError.
 def _text(pattern, limit=200):
@@ -139,7 +192,7 @@ class Settings:
     def __init__(self, raw=None, exists=True):
         self.raw = dict(raw or {})
         self.exists = exists
-        merged = dict(self.raw)
+        merged = renamed(self.raw)
         self._v = {}
         for key, default in DEFAULTS.items():
             self._v[key] = self._coerce(key, merged.get(key, default), default)
@@ -245,14 +298,11 @@ def save(updates, path=None):
         broken = p.with_name(p.name + ".broken")
         if not broken.exists():
             broken.write_text(p.read_text(errors="replace"))
-    cfg = dict(raw)
+    cfg = renamed(raw)
     cfg.update(clean)
     cfg.setdefault("config_version", CONFIG_VERSION)
     cfg["setup_done"] = True
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
-    os.replace(tmp, p)
+    _write_json(p, cfg)
     return load(p)
 
 

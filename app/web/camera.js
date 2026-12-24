@@ -2,6 +2,19 @@ const $ = (s) => document.querySelector(s), $$ = (s) => [...document.querySelect
 const COL = ["#0a84ff", "#30d158", "#ff9f0a", "#bf5af2", "#ff453a", "#64d2ff", "#ffd60a", "#ff6482"];
 const SVG = {mute: '<path d="M4 9v6h4l5 4V5L8 9zM17 9l5 6M22 9l-5 6"/>', bin: '<path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/>', dir: '<path d="M3 18V6h6l2 2h10v10z"/>'};
 const SR = 48000;
+// Framed by another page (a dashboard listed in CAMERA_FRAMES): class "embedded", and it may set the theme
+// (never saved): the page says {hub: "ready"}, the frame answers {hub: "theme", theme: "light" | "dark" | "auto"}.
+if (window.top !== window) {
+  document.documentElement.classList.add("embedded");
+  fetch("embed.json").then((r) => r.json()).then(({origins}) => {
+    addEventListener("message", (e) => {
+      if (e.source !== parent || !origins.includes(e.origin) || e.data?.hub !== "theme") return;
+      const t = e.data.theme;
+      if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme;
+    });
+    origins.forEach((o) => parent.postMessage({hub: "ready"}, o));
+  }).catch(() => {});
+}
 const TAKES_SHOWN = 5;
 let allTakes = false;
 let ws, S = null, M = null, Mt = 0, seen = true, retry = 300, held = new Map();

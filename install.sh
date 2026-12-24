@@ -71,6 +71,9 @@ if [ -n "$RELAY_TO" ]; then
     echo "adb relay set up: ${RELAY_BIND:-127.0.0.1}:5555 -> $RELAY_TO:5555 ($(have socat && echo socat present || echo 'socat missing'))"
 fi
 
+# ---- renamed config keys and state file of an earlier version ----
+"$HERE/bin/pixel-obs" migrate || echo "WARNING: config migration failed (see above)." >&2
+
 # ---- config.json: created on first run (with its version), never rewritten entirely ----
 CONFIG_OUT="$CFG/config.json" EXAMPLE="$HERE/config/example-config.json" RELAYS="$RELAYS" EXPOSE_HTTPS="$EXPOSE_HTTPS" \
 PANEL_PORT="$PANEL_PORT" OBS_PORT="$OBS_PORT" python3 - <<'PY'

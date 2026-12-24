@@ -15,6 +15,7 @@ Everything goes through obs-websocket and nothing runs inside OBS: a Lua script 
 
 Usage: pixel-obs            # the service (panel and guard)
                 pixel-obs CMD        # vertical | horizontal | rotate | flip | mirror | off | measure | state (to the running service)
+                pixel-obs migrate    # rewrites renamed config keys and state file (also done at service start)
                 pixel-obs panel      # opens (or reopens in front) the Pixel camera window
 """
 import asyncio
@@ -381,6 +382,7 @@ class Guard:
         self.powered_at = -1.0   # last power on by a button (time.monotonic)
         self.state = {"camera": False, "mode": S.format if S.format in FORMATS else "vertical", "flipped": False, "quarter": 0, "mirror": True}
         try:
+            pc.migrate_state(STATE)
             self.state.update(json.loads(STATE.read_text()))
         except (OSError, ValueError):
             pass
@@ -1553,6 +1555,10 @@ if __name__ == "__main__":
         if sys.argv[1] == "window":
             window()
             sys.exit(0)
+        if sys.argv[1] == "migrate":
+            print("config: " + ("migrated" if pc.migrate_config() else "up to date"))
+            print("state: " + ("migrated" if pc.migrate_state(STATE) else "up to date"))
+            sys.exit(0)
         if sys.argv[1] == "expose":
             expose()
             sys.exit(0)
@@ -1560,4 +1566,5 @@ if __name__ == "__main__":
             sys.exit(__doc__)
         client(sys.argv[1])
     else:
+        pc.migrate_config()
         asyncio.run(service())

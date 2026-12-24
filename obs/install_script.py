@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 LUA = str(Path(__file__).resolve().parent / "pixel-constant-latency.lua")
+NAMES = ("pixel-constant-latency.lua", "pixel-sans-file.lua")   # current and former file name
 # native OBS and Flatpak OBS keep their collections in two places
 SCENES = [Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "obs-studio/basic/scenes",
           Path.home() / ".var/app/com.obsproject.Studio/config/obs-studio/basic/scenes"]
@@ -20,9 +21,11 @@ def added_one(collection):
     if not any(s.get("name") == "Pixel" and s.get("id") == "ffmpeg_source" for s in collection.get("sources", [])):
         return False
     scripts = collection.setdefault("modules", {}).setdefault("scripts-tool", [])
-    if any(s.get("path") == LUA for s in scripts):
+    ours = [s for s in scripts if Path(s.get("path", "")).name in NAMES]
+    if len(ours) == 1 and ours[0]["path"] == LUA:
         return False
-    scripts.append({"path": LUA, "settings": {}})
+    # an entry left from another clone or from the former file name is replaced, never doubled
+    scripts[:] = [s for s in scripts if s not in ours] + [{"path": LUA, "settings": {}}]
     return True
 
 

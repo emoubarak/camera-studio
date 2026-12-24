@@ -102,6 +102,19 @@ def best(fm):
 _cache = {}
 
 
+def pairs(env):
+    """"text=value;text=value" from the environment (camera.env) -> [(text, value)]."""
+    return [(k.strip(), v.strip()) for k, _, v in (p.partition("=") for p in os.environ.get(env, "").split(";")) if k.strip() and v.strip()]
+
+
+def camera_name(nm):
+    """Label of a camera: CAMERA_LABELS first ("part of the V4L2 name=Label"), then the name itself."""
+    for text, label in pairs("CAMERA_LABELS"):
+        if text.lower() in nm.lower():
+            return label
+    return "C920" if "c920" in nm.lower() else nm.split(":")[0]
+
+
 def cameras():
     """[(id, label, device or None)]"""
     res, seen_pixel = [], False
@@ -120,8 +133,7 @@ def cameras():
             continue                        # infrared and metadata nodes
         pixel = "pixel" in nm.lower()
         seen_pixel |= pixel
-        label = "Pixel (USB)" if pixel else \
-            "C920" if "c920" in nm.lower() else nm.split(":")[0]
+        label = "Pixel (USB)" if pixel else camera_name(nm)
         cid = "pixel-usb" if pixel else "v4l2:" + nm
         if cid not in [r[0] for r in res]:
             res.append((cid, label, dev))
@@ -219,6 +231,10 @@ def gain(mic):
     if not m:
         return None
     db = float(m.group(2))
+    # CAMERA_MIC_GAIN="part of the device name=60": show the gain of that microphone's preamp (volume + 60 dB)
+    off = next((float(v) for text, v in pairs("CAMERA_MIC_GAIN") if text in mic and re.fullmatch(r"-?\d+(\.\d+)?", v)), None)
+    if off is not None:
+        return min(1.0, int(m.group(1)) / 100), f"{max(0, off + db):.0f} dB"
     return min(1.0, int(m.group(1)) / 100), f"{db:+.0f} dB" if db > -99 else "Off"
 
 

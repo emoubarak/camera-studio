@@ -130,6 +130,11 @@ async def take(req):
     return web.FileResponse(p, headers=h)
 
 
+async def embed(req):
+    """The origins the page may talk to when another page frames it (CAMERA_FRAMES, none by default)."""
+    return web.json_response({"origins": [o.rstrip("/") for o in FRAMES.split()]}, headers=HEADERS)
+
+
 async def static(req):
     name = req.match_info["name"] or "index.html"
     f = (R / "web" / name).resolve()
@@ -142,7 +147,8 @@ def serve(ready):
     global aio
     aio = asyncio.new_event_loop(); asyncio.set_event_loop(aio)
     app = web.Application()
-    app.add_routes([web.get("/healthz", lambda r: health()), web.get("/ws", socket), web.get("/take/{token}/{name}", take),
+    app.add_routes([web.get("/healthz", lambda r: health()), web.get("/ws", socket), web.get("/embed.json", embed),
+                    web.get("/take/{token}/{name}", take),
                     web.get("/take/{token}/{name}/{track}", take), web.get("/{name:.*}", static)])
     async def up():
         r = web.AppRunner(app, access_log=None, shutdown_timeout=1); await r.setup()

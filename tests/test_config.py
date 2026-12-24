@@ -180,5 +180,54 @@ class FreshInstall(unittest.TestCase):
         self.assertEqual(journal, [])   # no request: microphone, offset and second webcam left as they are
 
 
+class Migration(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+
+    def old(self):
+        cfg = {k: v for k, v in EXISTING_CONFIG.items() if k != "source_second_webcam"}
+        return {**cfg, "source_c920": "Second webcam", "my_own_key": 1}
+
+    def test_old_key_is_read_then_rewritten_once(self):
+        p = self.dir / "config.json"
+        p.write_text(json.dumps(self.old()))
+        self.assertEqual(pc.load(p).source_second_webcam, "Second webcam")
+        self.assertTrue(pc.migrate_config(p))
+        new = json.loads(p.read_text())
+        self.assertEqual(new["source_second_webcam"], "Second webcam")
+        self.assertNotIn("source_c920", new)
+        self.assertEqual(new["my_own_key"], 1)
+        self.assertEqual(new["relays"], EXISTING_CONFIG["relays"])
+        self.assertEqual(json.loads((self.dir / "config.json.before-rename").read_text()), self.old())
+        self.assertFalse(pc.migrate_config(p))
+
+    def test_symlinked_config_stays_a_link(self):
+        real = self.dir / "instance.json"
+        real.write_text(json.dumps(self.old()))
+        link = self.dir / "config.json"
+        link.symlink_to(real)
+        pc.migrate_config(link)
+        pc.save({"fps": 60}, link)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(json.loads(real.read_text())["fps"], 60)
+
+    def test_state_file(self):
+        (self.dir / "etat.json").write_text('{"camera": false, "mode": "vertical", "retourne": true, "quart": 3, "miroir": false}')
+        new = self.dir / "state.json"
+        self.assertTrue(pc.migrate_state(new))
+        self.assertEqual(json.loads(new.read_text()), {"camera": False, "mode": "vertical", "flipped": True, "quarter": 3, "mirror": False})
+        self.assertFalse(pc.migrate_state(new))
+
+    def test_obs_script_of_a_former_clone_is_replaced(self):
+        spec = importlib.util.spec_from_file_location("install_script", BIN.parent / "obs" / "install_script.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        col = {"sources": [{"name": "Pixel", "id": "ffmpeg_source"}],
+               "modules": {"scripts-tool": [{"path": "/old/clone/obs/pixel-sans-file.lua", "settings": {}}, {"path": "/x/other.lua", "settings": {}}]}}
+        self.assertTrue(mod.added_one(col))
+        self.assertEqual([s["path"] for s in col["modules"]["scripts-tool"]], ["/x/other.lua", mod.LUA])
+        self.assertFalse(mod.added_one(col))
+
+
 if __name__ == "__main__":
     unittest.main()
