@@ -1,6 +1,6 @@
 # camera-studio
 
-<p align="center"><img src="docs/banner.svg" alt="camera-studio: a recording studio in your browser, on Linux" width="100%"></p>
+<p align="center"><img src="docs/banner.svg" alt="camera-studio: a recording studio in your browser, on Linux" width="640"></p>
 
 **Film yourself playing or talking on Linux, and keep every microphone and loop as its own track.** For webcams, or an
 Android phone inside OBS.
@@ -16,12 +16,22 @@ No Python environment is created: the app uses the system Python, which provides
 
 ```sh
 git clone https://github.com/emoubarak/camera-studio && cd camera-studio
+mkdir -p ~/.local/bin
 ln -s "$PWD/camera-studio" ~/.local/bin/camera-studio
 camera-studio install            # config and user units, nothing started
 camera-studio doctor
 ```
 
-<p align="center"><img src="docs/doctor.svg" alt="Output of camera-studio doctor: tools and Python modules all ok" width="90%"></p>
+```text
+$ camera-studio doctor
+[ok] python: 3.14
+[ok] config: ~/.config/camera-studio/config.toml
+[ok] ffmpeg: takes and phone stream
+[ok] gcc: builds the loop engine
+[ok] adb: phone camera
+[ok] pw-cli: PipeWire
+[ok] python modules: aiohttp, gi, numpy, websockets
+```
 
 ```sh
 camera-studio install --enable   # start the Camera app on http://127.0.0.1:8728/
