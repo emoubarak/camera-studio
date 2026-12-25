@@ -1,6 +1,46 @@
 # camera-studio
 
-A recording studio in the browser for Linux, for people who film themselves playing or talking: cameras (webcams or an Android phone), microphones, a loop station, and an optional panel that drives an Android phone camera inside OBS.
+<p align="center"><img src="docs/banner.svg" alt="camera-studio: a recording studio in your browser, on Linux" width="100%"></p>
+
+**Film yourself playing or talking on Linux, and keep every microphone and loop as its own track.** For webcams, or an
+Android phone inside OBS.
+
+- **One page to record.** Up to two cameras, side by side or picture in picture, horizontal or vertical. No OBS needed.
+- **Play over yourself.** A loop station with count-in, metronome, undo and latency calibration.
+- **A phone camera that comes back.** The OBS half watches the Android camera and the microphone and reconnects them
+  when they stop.
+
+## Install
+
+No Python environment is created: the app uses the system Python, which provides PyGObject.
+
+```sh
+git clone https://github.com/emoubarak/camera-studio && cd camera-studio
+ln -s "$PWD/camera-studio" ~/.local/bin/camera-studio
+camera-studio install            # config and user units, nothing started
+camera-studio doctor
+```
+
+<p align="center"><img src="docs/doctor.svg" alt="Output of camera-studio doctor: tools and Python modules all ok" width="90%"></p>
+
+```sh
+camera-studio install --enable   # start the Camera app on http://127.0.0.1:8728/
+```
+
+`app/install.sh` does the same for the Camera app in one go and builds the engine. With `--tailscale` it also records the tailnet name and serves the page over HTTPS:
+
+```sh
+app/install.sh               # or: app/install.sh --tailscale
+```
+
+## Requirements
+
+- Linux with PipeWire and Python 3.12 or later. Package names below are Fedora's.
+- Camera app: `gcc pipewire-devel python3-gobject python3-numpy python3-aiohttp gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-libav gstreamer1-plugin-openh264 pulseaudio-utils pipewire-utils v4l-utils ffmpeg`
+- OBS half: OBS Studio with obs-websocket, `android-tools` (adb), `ffmpeg`, `python3-websockets`, `python3-numpy`, `curl`; `python3-pyqt6-webengine` for the panel window (a browser also works); `socat` for the optional adb relay.
+- Phone: Android with USB webcam mode for the USB path, or adb over USB or wireless debugging for the Wi-Fi path. Tested on a Pixel 8 Pro.
+
+## Features
 
 Two parts share the repository and can be installed separately.
 
@@ -8,8 +48,6 @@ Two parts share the repository and can be installed separately.
 | --- | --- | --- |
 | `app/` | Camera app: films with up to two cameras, records takes, loop station. No OBS needed. | `http://127.0.0.1:8728/` |
 | `bin/`, `obs/` | `pixel-obs` service and `pixel-cam`: puts an Android phone camera into OBS and keeps it there. | `http://127.0.0.1:8726/` |
-
-## Features
 
 Camera app:
 
@@ -26,32 +64,6 @@ OBS half:
 - Microphone selection, gain, noise suppression and limiter applied to OBS.
 - Watches the camera and the microphone and reconnects them when they stop.
 - A Lua script for OBS that keeps the latency of the Wi-Fi source constant.
-
-## Requirements
-
-- Linux with PipeWire and Python 3.12 or later. Package names below are Fedora's.
-- Camera app: `gcc pipewire-devel python3-gobject python3-numpy python3-aiohttp gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-libav gstreamer1-plugin-openh264 pulseaudio-utils pipewire-utils v4l-utils ffmpeg`
-- OBS half: OBS Studio with obs-websocket, `android-tools` (adb), `ffmpeg`, `python3-websockets`, `python3-numpy`, `curl`; `python3-pyqt6-webengine` for the panel window (a browser also works); `socat` for the optional adb relay.
-- Phone: Android with USB webcam mode for the USB path, or adb over USB or wireless debugging for the Wi-Fi path. Tested on a Pixel 8 Pro.
-
-## Install
-
-No Python environment is created: the app uses the system Python, which provides PyGObject.
-
-From the clone:
-
-```sh
-ln -s "$PWD/camera-studio" ~/.local/bin/camera-studio
-camera-studio install            # config and user units, nothing started
-camera-studio doctor
-camera-studio install --enable   # start the Camera app
-```
-
-`app/install.sh` does the same for the Camera app in one go and builds the engine. With `--tailscale` it also records the tailnet name and serves the page over HTTPS:
-
-```sh
-app/install.sh               # or: app/install.sh --tailscale
-```
 
 ## Configuration
 
